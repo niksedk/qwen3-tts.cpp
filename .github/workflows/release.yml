@@ -11,10 +11,11 @@ on:
         type: choice
         options: [all, vulkan, cuda, cpu]
         default: all
-      windows_only:
-        description: 'Only rebuild Windows packages'
-        type: boolean
-        default: false
+      platform:
+        description: 'Platform to build'
+        type: choice
+        options: [all, windows, linux, macos]
+        default: all
       version:
         description: 'Release tag (e.g. v0.2.0). Leave empty to only upload zips as workflow artifacts without creating a release.'
         required: false
@@ -22,7 +23,7 @@ on:
 
 jobs:
   windows-vulkan:
-    if: github.event_name == 'push' || inputs.windows_variant == 'all' || inputs.windows_variant == 'vulkan'
+    if: github.event_name == 'push' || ((inputs.platform == 'all' || inputs.platform == 'windows') && (inputs.windows_variant == 'all' || inputs.windows_variant == 'vulkan'))
     name: Windows x64 (Vulkan)
     runs-on: windows-2022
     permissions:
@@ -111,7 +112,7 @@ jobs:
           prerelease: ${{ contains(steps.name.outputs.version, '-') }}
 
   windows-cuda:
-    if: github.event_name == 'push' || inputs.windows_variant == 'all' || inputs.windows_variant == 'cuda'
+    if: github.event_name == 'push' || ((inputs.platform == 'all' || inputs.platform == 'windows') && (inputs.windows_variant == 'all' || inputs.windows_variant == 'cuda'))
     name: Windows x64 (CUDA)
     runs-on: windows-2022
     permissions:
@@ -229,7 +230,7 @@ jobs:
           prerelease: ${{ contains(steps.name.outputs.version, '-') }}
 
   windows-cpu:
-    if: github.event_name == 'push' || inputs.windows_variant == 'all' || inputs.windows_variant == 'cpu'
+    if: github.event_name == 'push' || ((inputs.platform == 'all' || inputs.platform == 'windows') && (inputs.windows_variant == 'all' || inputs.windows_variant == 'cpu'))
     name: Windows x64 (CPU only, multi-variant)
     runs-on: windows-2022
     permissions:
@@ -317,7 +318,7 @@ jobs:
 
   linux-vulkan:
     name: Linux x64 (Vulkan + CPU fallback)
-    if: ${{ !inputs.windows_only }}
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -412,7 +413,7 @@ jobs:
 
   linux-arm64:
     name: Linux ARM64 (CPU only)
-    if: ${{ !inputs.windows_only }}
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-22.04-arm
     permissions:
       contents: write
@@ -506,8 +507,8 @@ jobs:
 
   macos-metal:
     name: macOS ARM64 (Metal)
-    if: ${{ !inputs.windows_only }}
-    runs-on: macos-latest
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: macos-15
     permissions:
       contents: write
 
