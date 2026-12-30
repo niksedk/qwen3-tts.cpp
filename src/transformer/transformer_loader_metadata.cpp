@@ -193,15 +193,15 @@ bool transformer_internal::ops::parse_config(TTSTransformer & self, struct gguf_
         "qwen3-tts.code_predictor.attention.head_count_kv",
         "qwen3tts.code_pred.n_kv_heads",
     }, cfg.n_key_value_heads);
-    // The CrispASR "qwen3tts" schema omits code_pred head_dim; derive it from d_model/heads
-    // (falls back to the talker head_dim) so it is correct for that schema too.
+    // Qwen3-TTS projects a 1024-wide predictor to 16 heads of 128.
+    // Its input width divided by head count would silently halve each head.
+    const int64_t norm = gguf_find_tensor(ctx, "code_pred.blk.0.attn_q_norm.weight");
+    const int32_t inferred_head_dim = norm >= 0 ? (int32_t) gguf_get_tensor_ne(ctx, norm)[0] : cfg.head_dim;
     cfg.code_pred_head_dim = get_u32_any({
         "qwen3-tts.code_pred.attention.key_length",
         "qwen3-tts.code_predictor.attention.key_length",
         "qwen3tts.code_pred.head_dim",
-    }, cfg.code_pred_n_attention_heads > 0
-           ? (int32_t) (cfg.code_pred_hidden_size / cfg.code_pred_n_attention_heads)
-           : cfg.head_dim);
+    }, inferred_head_dim);
     cfg.code_pred_rms_norm_eps = get_f32_any({
         "qwen3-tts.code_pred.attention.layer_norm_rms_epsilon",
         "qwen3-tts.code_predictor.attention.layer_norm_rms_epsilon",
@@ -360,8 +360,13 @@ bool transformer_internal::ops::parse_config(TTSTransformer & self, struct gguf_
     }
 
     if (cfg.speaker_id_map.empty()) {
-        const int64_t names_idx = gguf_find_key(ctx, "qwen3-tts.codec.speaker_names");
-        const int64_t ids_idx = gguf_find_key(ctx, "qwen3-tts.codec.speaker_ids");
+        int64_t names_idx = gguf_find_key(ctx, "qwen3-tts.codec.speaker_names");
+        int64_t ids_idx = gguf_find_key(ctx, "qwen3-tts.codec.speaker_ids");
+        // CrispASR stores speaker names and codec token IDs as parallel arrays.
+        if (names_idx < 0 && ids_idx < 0) {
+            names_idx = gguf_find_key(ctx, "qwen3tts.spk_names");
+            ids_idx = gguf_find_key(ctx, "qwen3tts.spk_token_ids");
+        }
         if (names_idx >= 0 && ids_idx >= 0 &&
             gguf_get_kv_type(ctx, names_idx) == GGUF_TYPE_ARRAY &&
             gguf_get_kv_type(ctx, ids_idx) == GGUF_TYPE_ARRAY &&

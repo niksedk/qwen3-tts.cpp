@@ -245,6 +245,10 @@ bool transformer_internal::ops::create_tensors(TTSTransformer & self, struct ggu
             error_msg = "Failed to create tensor: " + std::string(name);
             return false;
         }
+        if (ggml_nbytes(tensor) != gguf_get_tensor_size(ctx, i)) {
+            error_msg = "Transformer tensor size does not match model metadata: " + std::string(name);
+            return false;
+        }
         ggml_set_name(tensor, name);
         impl->model.tensors[name] = tensor;
 

@@ -239,6 +239,7 @@ bool TTSTransformer::load_model(const std::string & model_path) {
     }
 
     if (!transformer_internal::ops::create_tensors(*this, ctx)) {
+        free_transformer_model(impl_->model);
         gguf_free(ctx);
         if (meta_ctx) ggml_free(meta_ctx);
         return false;
