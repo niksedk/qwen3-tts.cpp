@@ -4,6 +4,7 @@ param (
     [switch]$UseNinja,
     [switch]$EnableCuda,
     [switch]$EnableCudaGraphs,
+    [switch]$EnableTiming,
     [switch]$BuildAll,
     [switch]$RunSmokeTest,
     [ValidateSet("Debug", "Release")]
@@ -125,6 +126,7 @@ if ($configuredGenerator -and $configuredGenerator -ne $expectedGenerator) {
 
 $cudaFlag = if ($EnableCuda) { "ON" } else { "OFF" }
 $cudaGraphsFlag = if ($EnableCudaGraphs -or $EnableCuda) { "ON" } else { "OFF" }
+$timingFlag = if ($EnableTiming) { "ON" } else { "OFF" }
 
 $configureArgs = @(
     "-S", $ScriptDir,
@@ -136,7 +138,8 @@ $configureArgs = @(
     "-DQWEN3_TTS_GGML_DIR=$resolvedGGMLDir",
     "-DQWEN3_TTS_CUDA=$cudaFlag",
     "-DGGML_CUDA=$cudaFlag",
-    "-DGGML_CUDA_GRAPHS=$cudaGraphsFlag"
+    "-DGGML_CUDA_GRAPHS=$cudaGraphsFlag",
+    "-DQWEN3_TTS_TIMING=$timingFlag"
 )
 
 if ($isNinja) {

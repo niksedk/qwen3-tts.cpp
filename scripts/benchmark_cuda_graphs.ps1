@@ -8,9 +8,13 @@ param(
     [int]$MaxTokens = 128,
     [int]$TopK = 1,
     [double]$Temperature = 0.0,
-    [string]$ModelF16 = "qwen3-tts-1.7b-base-f16.gguf",
-    [string]$ModelQ80 = "qwen3-tts-1.7b-base-q8_0.gguf",
-    [string]$ModelQ4K = "qwen3-tts-1.7b-base-q4_k.gguf"
+    [double]$MinAudioPeak = 1e-4,
+    [double]$MinAudioRms = 1e-6,
+    [int]$MinNonZeroSamples = 16,
+    [switch]$AllowSilentAudio,
+    [string]$ModelF16 = "qwen-talker-1.7b-base-BF16.gguf",
+    [string]$ModelQ80 = "qwen-talker-1.7b-base-Q8_0.gguf",
+    [string]$ModelQ4K = "qwen-talker-1.7b-base-Q4_K_M.gguf"
 )
 
 Set-StrictMode -Version Latest
@@ -18,6 +22,8 @@ $ErrorActionPreference = "Stop"
 if ($PSVersionTable.PSVersion.Major -ge 7) {
     $PSNativeCommandUseErrorActionPreference = $false
 }
+
+. (Join-Path $PSScriptRoot "wav_stats.ps1")
 
 function Find-FirstExisting([string[]]$paths) {
     foreach ($p in $paths) {
@@ -27,6 +33,15 @@ function Find-FirstExisting([string[]]$paths) {
         if (Test-Path $p) {
             return $p
         }
+    }
+    return $null
+}
+
+function Find-StudioModelDir() {
+    $candidate = Join-Path $env:USERPROFILE ".qwen-tts-studio\models"
+    if ((Test-Path -LiteralPath (Join-Path $candidate "qwen-talker-1.7b-base-Q8_0.gguf")) -and
+        (Test-Path -LiteralPath (Join-Path $candidate "qwen-tokenizer-12hz-Q8_0.gguf"))) {
+        return (Resolve-Path -LiteralPath $candidate).Path
     }
     return $null
 }
@@ -119,7 +134,12 @@ function Parse-Timing([string]$text) {
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $resolvedBuildDir = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $repoRoot $BuildDir }
-$resolvedModelDir = if ([System.IO.Path]::IsPathRooted($ModelDir)) { $ModelDir } else { Join-Path $repoRoot $ModelDir }
+$studioModelDir = Find-StudioModelDir
+if ($ModelDir -eq "models" -and $studioModelDir) {
+    $resolvedModelDir = $studioModelDir
+} else {
+    $resolvedModelDir = if ([System.IO.Path]::IsPathRooted($ModelDir)) { $ModelDir } else { Join-Path $repoRoot $ModelDir }
+}
 $resolvedOutputDir = if ([System.IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $repoRoot $OutputDir }
 
 New-Item -Path $resolvedOutputDir -ItemType Directory -Force | Out-Null
@@ -159,6 +179,10 @@ try {
                 AudioSec  = ""
                 RTF       = ""
                 XRealtime = ""
+                AudioStatus = ""
+                AudioPeak = ""
+                AudioRms = ""
+                AudioNonZeroSamples = ""
                 LogPath   = $logPath
                 WavPath   = $wavPath
             })
@@ -200,7 +224,18 @@ try {
         ) -join "`r`n"
         Set-Content -Path $logPath -Value $logBody -Encoding UTF8
 
-        $status = if ($res.ExitCode -eq 0 -and (Test-Path $wavPath)) { "PASS" } else { "FAIL" }
+        $wavStats = if (Test-Path $wavPath) { Get-WavAudioStats -Path $wavPath } else { New-EmptyWavAudioStats -path $wavPath -errorMessage "file not found" }
+        $audioStatus = Get-WavAudioQualityStatus -Stats $wavStats -MinPeak $MinAudioPeak -MinRms $MinAudioRms -MinNonZeroSamples $MinNonZeroSamples
+        $status = if ($res.ExitCode -ne 0 -or -not (Test-Path $wavPath)) {
+            "FAIL"
+        } elseif ($audioStatus -eq "OK" -or $AllowSilentAudio) {
+            "PASS"
+        } else {
+            $audioStatus
+        }
+        if ($null -eq $timing.AudioSec -and $wavStats.Valid) {
+            $timing.AudioSec = $wavStats.DurationSec
+        }
 
         $results.Add([PSCustomObject]@{
             Run       = $run.Name
@@ -214,6 +249,10 @@ try {
             AudioSec  = if ($null -ne $timing.AudioSec) { [Math]::Round($timing.AudioSec, 3) } else { $null }
             RTF       = if ($null -ne $timing.RTF) { [Math]::Round($timing.RTF, 3) } else { $null }
             XRealtime = if ($null -ne $timing.XRealtime) { [Math]::Round($timing.XRealtime, 3) } else { $null }
+            AudioStatus = $audioStatus
+            AudioPeak = if ($wavStats.Valid) { [Math]::Round($wavStats.Peak, 8) } else { $null }
+            AudioRms = if ($wavStats.Valid) { [Math]::Round($wavStats.Rms, 8) } else { $null }
+            AudioNonZeroSamples = if ($wavStats.Valid) { $wavStats.NonZeroSamples } else { $null }
             LogPath   = $logPath
             WavPath   = $wavPath
         })
@@ -229,13 +268,13 @@ finally {
 
 $csvPath = Join-Path $resolvedOutputDir "benchmark_summary.csv"
 $results |
-    Select-Object Run, Model, Graphs, Status, ExitCode, TotalMs, GenMs, DecodeMs, AudioSec, RTF, XRealtime, LogPath, WavPath |
+    Select-Object Run, Model, Graphs, Status, ExitCode, TotalMs, GenMs, DecodeMs, AudioSec, RTF, XRealtime, AudioStatus, AudioPeak, AudioRms, AudioNonZeroSamples, LogPath, WavPath |
     Export-Csv -NoTypeInformation -Encoding UTF8 -Path $csvPath
 
 Write-Host ""
 Write-Host "Benchmark Summary" -ForegroundColor Cyan
 $results |
-    Select-Object Run, Model, Graphs, Status, ExitCode, TotalMs, GenMs, DecodeMs, AudioSec, RTF, XRealtime |
+    Select-Object Run, Model, Graphs, Status, ExitCode, TotalMs, GenMs, DecodeMs, AudioSec, RTF, XRealtime, AudioStatus, AudioPeak, AudioRms |
     Format-Table -AutoSize
 
 Write-Host ""

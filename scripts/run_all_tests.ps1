@@ -3,15 +3,16 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
     [string]$ModelDir = "models",
-    [string]$ModelName06 = "qwen3-tts-0.6b-f16.gguf",
-    [string]$ModelName17Base = "qwen3-tts-1.7b-base-f16.gguf",
-    [string]$ModelName17Custom = "qwen3-tts-1.7b-customvoice-f16.gguf",
+    [string]$ModelName06 = "qwen-talker-0.6b-base-Q8_0.gguf",
+    [string]$ModelName17Base = "qwen-talker-1.7b-base-Q8_0.gguf",
+    [string]$ModelName17Custom = "qwen-talker-1.7b-customvoice-Q8_0.gguf",
     [string]$Model17Speaker = "vivian",
     [string]$ReferenceAudio = "examples/readme_clone_input.wav",
     [string]$OutputDir = "test_output",
     [switch]$BuildFirst,
     [switch]$BuildMissingTargets,
     [switch]$RequireComponentTests,
+    [switch]$RequireIclSmoke,
     [switch]$Skip17B,
     [switch]$PrepareAssets,
     [switch]$GenerateMissingAssets
@@ -57,6 +58,16 @@ function Find-FirstExisting([string[]]$paths) {
         if (Test-Path $p) {
             return $p
         }
+    }
+    return $null
+}
+
+function Find-StudioModelDir() {
+    $candidate = Join-Path $env:USERPROFILE ".qwen-tts-studio\models"
+    if ((Test-Path -LiteralPath (Join-Path $candidate "qwen-talker-0.6b-base-Q8_0.gguf")) -and
+        (Test-Path -LiteralPath (Join-Path $candidate "qwen-talker-1.7b-base-Q8_0.gguf")) -and
+        (Test-Path -LiteralPath (Join-Path $candidate "qwen-tokenizer-12hz-Q8_0.gguf"))) {
+        return (Resolve-Path -LiteralPath $candidate).Path
     }
     return $null
 }
@@ -349,7 +360,12 @@ if ($hadDebugDumpEnv) {
 }
 
 $resolvedBuildDir = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $repoRoot $BuildDir }
-$resolvedModelDir = if ([System.IO.Path]::IsPathRooted($ModelDir)) { $ModelDir } else { Join-Path $repoRoot $ModelDir }
+$studioModelDir = Find-StudioModelDir
+if ($ModelDir -eq "models" -and $studioModelDir) {
+    $resolvedModelDir = $studioModelDir
+} else {
+    $resolvedModelDir = if ([System.IO.Path]::IsPathRooted($ModelDir)) { $ModelDir } else { Join-Path $repoRoot $ModelDir }
+}
 $resolvedOutputDir = if ([System.IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $repoRoot $OutputDir }
 
 if ($BuildFirst) {
@@ -423,7 +439,7 @@ if (-not $tokenizerExe -or -not $encoderExe -or -not $transformerExe -or -not $d
 $ttsModel = Join-Path $resolvedModelDir $ModelName06
 $ttsModel17Base = Join-Path $resolvedModelDir $ModelName17Base
 $ttsModel17Custom = Join-Path $resolvedModelDir $ModelName17Custom
-$tokModel = Join-Path $resolvedModelDir "qwen3-tts-tokenizer-f16.gguf"
+$tokModel = Join-Path $resolvedModelDir "qwen-tokenizer-12hz-Q8_0.gguf"
 $resolvedRefAudioArg = if ([System.IO.Path]::IsPathRooted($ReferenceAudio)) {
     $ReferenceAudio
 } else {
@@ -475,7 +491,7 @@ $preflightChecks = @(
     @{ Label = "TTS model (0.6B)";           Path = $ttsModel;       Required = $true;  Hint = "Place $ModelName06 under '$resolvedModelDir'." },
     @{ Label = "TTS model (1.7B Base)";      Path = $ttsModel17Base; Required = $run17B; Hint = "Place $ModelName17Base under '$resolvedModelDir'." },
     @{ Label = "TTS model (1.7B Custom)";    Path = $ttsModel17Custom; Required = $run17B; Hint = "Place $ModelName17Custom under '$resolvedModelDir'." },
-    @{ Label = "Tokenizer model";            Path = $tokModel;       Required = $true;  Hint = "Place qwen3-tts-tokenizer-f16.gguf under '$resolvedModelDir'." },
+    @{ Label = "Tokenizer model";            Path = $tokModel;       Required = $true;  Hint = "Place qwen-tokenizer-12hz-Q8_0.gguf under '$resolvedModelDir'." },
     @{ Label = "Reference audio";            Path = $refAudio;       Required = $true; Hint = "Use -ReferenceAudio or place examples/readme_clone_input.wav." },
     @{ Label = "Encoder reference embedding";Path = $encoderRef;     Required = $RequireComponentTests; Hint = "Run: pwsh -File .\scripts\prepare_test_assets.ps1 -GenerateMissing" },
     @{ Label = "Decoder codes";              Path = $decoderCodes;   Required = $RequireComponentTests; Hint = "Run: pwsh -File .\scripts\prepare_test_assets.ps1 -GenerateMissing" },
@@ -552,6 +568,26 @@ if ($decoderExe -and (Test-Path $tokModel) -and $decoderCodes) {
     Add-Skip "Decoder (binary/model/codes missing)"
 }
 
+Write-Section "Section 1b: Lightweight Helper Smokes"
+
+$pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+$speechTokenizerPaddingSmokeScript = Join-Path $repoRoot "scripts/test_speech_tokenizer_padding_smoke.py"
+if ($null -eq $pythonCmd) {
+    Add-Skip "Speech tokenizer padding smoke (python missing)"
+} elseif (-not (Test-Path $speechTokenizerPaddingSmokeScript)) {
+    Add-Fail "Speech tokenizer padding smoke (script missing)"
+} else {
+    $speechTokenizerPaddingSmokeRes = Invoke-CommandCapture -exe $pythonCmd.Source -commandArgs @(
+        $speechTokenizerPaddingSmokeScript
+    )
+    if ($speechTokenizerPaddingSmokeRes.ExitCode -eq 0) {
+        Add-Pass "Speech tokenizer padding smoke"
+    } else {
+        Add-Fail "Speech tokenizer padding smoke (exit code: $($speechTokenizerPaddingSmokeRes.ExitCode))"
+        Write-OutputTail -output $speechTokenizerPaddingSmokeRes.Output
+    }
+}
+
 Write-Section "Section 2: CLI Output Regression Checks (0.6B)"
 
 if (-not $cliExe) {
@@ -593,6 +629,37 @@ if (-not $cliExe) {
         }
     } else {
         Add-Skip "CLI voice cloning (reference audio missing)"
+    }
+
+    if ($RequireIclSmoke) {
+        $referenceTextFile = Join-Path $repoRoot "reference_text.txt"
+        if ($refAudio -and (Test-Path $referenceTextFile)) {
+            $iclOut = Join-Path $resolvedOutputDir "regression_icl_reference_text.wav"
+            Write-Host ""
+            Write-Host "--- CLI ICL voice cloning with reference text ---"
+            $iclRes = Invoke-CommandCapture -exe $cliExe -commandArgs @(
+                "-m", $resolvedModelDir,
+                "-t", "This is a longer ICL smoke test. The output should contain clear spoken audio, not only noise or silence.",
+                "-r", $refAudio,
+                "--reference-text-file", $referenceTextFile,
+                "--temperature", "0.9",
+                "--top-k", "50",
+                "--top-p", "1.0",
+                "--seed", "42",
+                "--max-tokens", "48",
+                "-o", $iclOut
+            )
+            if ($iclRes.ExitCode -eq 0) {
+                Validate-WavOutput -testName "CLI ICL voice cloning with reference text" -wavPath $iclOut -minDurationSec 1.0 -maxDurationSec 8.0 | Out-Null
+            } else {
+                Add-Fail "CLI ICL voice cloning with reference text (exit code: $($iclRes.ExitCode))"
+                Write-OutputTail -output $iclRes.Output
+            }
+        } else {
+            Add-Fail "CLI ICL voice cloning with reference text (reference audio/text missing)"
+        }
+    } else {
+        Add-Skip "CLI ICL voice cloning with reference text (enable with -RequireIclSmoke)"
     }
 }
 

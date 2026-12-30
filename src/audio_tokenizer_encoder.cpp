@@ -9,9 +9,11 @@ AudioTokenizerEncoder::AudioTokenizerEncoder()
 }
 
 AudioTokenizerEncoder::~AudioTokenizerEncoder() {
-    auto & state = impl_->state;
+    unload_model();
+}
 
-    free_speaker_encoder_model(impl_->model);
+void AudioTokenizerEncoder::unload_model() {
+    auto & state = impl_->state;
 
     if (state.sched) {
         ggml_backend_sched_free(state.sched);
@@ -29,6 +31,7 @@ AudioTokenizerEncoder::~AudioTokenizerEncoder() {
     state.compute_meta.clear();
     state.mel_filterbank.clear();
     state.stft_window.clear();
+    free_speaker_encoder_model(impl_->model);
 }
 
 const speaker_encoder_config & AudioTokenizerEncoder::get_config() const {

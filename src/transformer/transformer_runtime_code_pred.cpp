@@ -1,12 +1,14 @@
 #include "tts_transformer.h"
 #include "transformer/transformer_state_internal.h"
 #include "transformer/transformer_internal.h"
+#include "transformer/transformer_sampling.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <random>
 #include <utility>
 #include <vector>
 
@@ -14,16 +16,311 @@ namespace qwen3_tts {
 
 namespace {
 
-int32_t argmax_code_pred(const float * data, int32_t n) {
-    int32_t max_idx = 0;
-    float max_val = data[0];
-    for (int32_t i = 1; i < n; ++i) {
-        if (data[i] > max_val) {
-            max_val = data[i];
-            max_idx = i;
+bool ensure_code_pred_static_masks(tts_transformer_state & state) {
+    const int32_t n_ctx = state.code_pred_cache.n_ctx;
+    if (n_ctx <= 0) {
+        return false;
+    }
+
+    const size_t prefill_size = (size_t) n_ctx * 2;
+    const size_t step_size = (size_t) n_ctx * 15;
+    if (state.code_pred_static_mask_n_ctx == n_ctx &&
+        state.code_pred_prefill_mask.size() == prefill_size &&
+        state.code_pred_step_masks.size() == step_size) {
+        return true;
+    }
+
+    const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
+    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+
+    state.code_pred_prefill_mask.assign(prefill_size, neg_inf);
+    state.code_pred_prefill_mask[0] = zero;
+    state.code_pred_prefill_mask[(size_t) n_ctx] = zero;
+    state.code_pred_prefill_mask[(size_t) n_ctx + 1] = zero;
+
+    state.code_pred_step_masks.assign(step_size, neg_inf);
+    for (int step = 1; step < 15; ++step) {
+        ggml_fp16_t * row = state.code_pred_step_masks.data() + (size_t) step * n_ctx;
+        const int32_t max_unmasked = std::min<int32_t>(n_ctx - 1, step + 1);
+        for (int32_t i = 0; i <= max_unmasked; ++i) {
+            row[i] = zero;
         }
     }
-    return max_idx;
+
+    state.code_pred_static_mask_n_ctx = n_ctx;
+    return true;
+}
+
+bool env_flag_value(const char * name) {
+#if defined(_MSC_VER)
+    char * value = nullptr;
+    size_t value_len = 0;
+    if (_dupenv_s(&value, &value_len, name) != 0 || !value) {
+        return false;
+    }
+    const bool enabled = value[0] != '\0' && value[0] != '0';
+    std::free(value);
+    return enabled;
+#else
+    const char * value = std::getenv(name);
+    return value && value[0] != '\0' && value[0] != '0';
+#endif
+}
+
+bool env_flag_disabled(const char * name) {
+#if defined(_MSC_VER)
+    char * value = nullptr;
+    size_t value_len = 0;
+    if (_dupenv_s(&value, &value_len, name) != 0 || !value) {
+        return false;
+    }
+    const bool disabled = value[0] == '0';
+    std::free(value);
+    return disabled;
+#else
+    const char * value = std::getenv(name);
+    return value && value[0] == '0';
+#endif
+}
+
+bool graph_stats_enabled() {
+    static const bool enabled = env_flag_value("QWEN3_TTS_GRAPH_STATS");
+    return enabled;
+}
+
+bool code_pred_replay_enabled() {
+    static const bool enabled = !env_flag_disabled("QWEN3_TTS_CODE_PRED_REPLAY_GRAPHS");
+    return enabled;
+}
+
+void maybe_log_code_pred_graph_stats(tts_transformer_private & impl, ggml_cgraph * gf,
+                                     int32_t graph_index, const char * label) {
+    if (!gf || graph_index < 0 || graph_index >= 15) {
+        return;
+    }
+    if (!graph_stats_enabled()) {
+        return;
+    }
+
+    if (impl.state.code_pred_graph_stats_logged.size() != 15) {
+        impl.state.code_pred_graph_stats_logged.assign(15, 0);
+    }
+    if (impl.state.code_pred_graph_stats_logged[(size_t) graph_index]) {
+        return;
+    }
+    impl.state.code_pred_graph_stats_logged[(size_t) graph_index] = 1;
+
+    fprintf(stderr,
+            "  CodePred graph stats [%s]: nodes=%d graph_size=%d capacity=%d\n",
+            label, ggml_graph_n_nodes(gf), ggml_graph_size(gf), QWEN3_TTS_CODE_PRED_MAX_NODES);
+}
+
+bool reserve_code_pred_dedicated_schedulers(TTSTransformer & self, tts_transformer_private & impl,
+                                            bool use_hidden_bridge) {
+    auto & state = impl.state;
+    if (!state.code_pred_prefill_sched || !state.code_pred_step_sched) {
+        return false;
+    }
+    if (state.code_pred_sched_reserved) {
+        return true;
+    }
+    if (state.code_pred_sched_reserve_failed) {
+        return false;
+    }
+
+    struct ggml_cgraph * prefill_graph =
+        transformer_internal::ops::build_code_pred_prefill_graph(self, use_hidden_bridge);
+    const bool prefill_ok =
+        prefill_graph && ggml_backend_sched_reserve(state.code_pred_prefill_sched, prefill_graph);
+    ggml_backend_sched_reset(state.code_pred_prefill_sched);
+
+    struct ggml_cgraph * step_graph =
+        transformer_internal::ops::build_code_pred_step_graph(self, 15, 14);
+    const bool step_ok =
+        step_graph && ggml_backend_sched_reserve(state.code_pred_step_sched, step_graph);
+    ggml_backend_sched_reset(state.code_pred_step_sched);
+
+    if (!prefill_ok || !step_ok) {
+        state.code_pred_sched_reserved = false;
+        state.code_pred_sched_reserve_failed = true;
+        fprintf(stderr,
+                "  CodePred dedicated scheduler reserve failed; falling back to the main scheduler\n");
+        return false;
+    }
+
+    state.code_pred_sched_reserved = true;
+    fprintf(stderr, "  CodePred dedicated schedulers: reserved\n");
+    return true;
+}
+
+bool ensure_code_pred_replay_graphs(TTSTransformer & self, tts_transformer_private & impl,
+                                    bool use_hidden_bridge) {
+    auto & state = impl.state;
+    if (!code_pred_replay_enabled()) {
+        return false;
+    }
+    if (!use_hidden_bridge) {
+        return false;
+    }
+    if (state.code_pred_replay_ready) {
+        const code_pred_graph_mode requested_mode = state.code_pred_device_chain_active
+            ? code_pred_graph_mode::device_chain_replay
+            : code_pred_graph_mode::legacy_replay;
+        if (state.code_pred_mode == requested_mode) {
+            return true;
+        }
+
+        // The host-token and device-token graphs have different inputs and
+        // outputs. A resident process may cross the automatic dispatch
+        // threshold between requests, so rebuild instead of replaying a graph
+        // created for the other contract.
+        for (ggml_backend_sched_t sched : state.code_pred_replay_scheds) {
+            if (sched) {
+                ggml_backend_sched_reset(sched);
+            }
+        }
+        state.code_pred_replay_ready = false;
+        state.code_pred_replay_graphs.clear();
+        state.code_pred_mode = code_pred_graph_mode::none;
+    }
+    if (state.code_pred_replay_failed) {
+        return false;
+    }
+    if (!state.backend) {
+        return false;
+    }
+
+    std::vector<ggml_backend_t> backends;
+    backends.push_back(state.backend);
+    if (state.backend_cpu) {
+        backends.push_back(state.backend_cpu);
+    }
+
+    if (state.code_pred_replay_scheds.empty()) {
+        state.code_pred_replay_scheds.assign(15, nullptr);
+        for (int i = 0; i < 15; ++i) {
+            state.code_pred_replay_scheds[(size_t) i] = ggml_backend_sched_new(
+                backends.data(), nullptr, (int) backends.size(), QWEN3_TTS_CODE_PRED_MAX_NODES, false, true);
+            if (!state.code_pred_replay_scheds[(size_t) i]) {
+                state.code_pred_replay_failed = true;
+                fprintf(stderr,
+                        "  CodePred replay graph schedulers failed to initialize; using dynamic graphs\n");
+                return false;
+            }
+        }
+    }
+
+    state.code_pred_replay_graphs.assign(15, nullptr);
+    state.code_pred_replay_graphs[0] =
+        transformer_internal::ops::build_code_pred_prefill_graph(self, true);
+    if (!state.code_pred_replay_graphs[0]) {
+        state.code_pred_replay_failed = true;
+        return false;
+    }
+
+    for (int step = 1; step < 15; ++step) {
+        state.code_pred_replay_graphs[(size_t) step] =
+            transformer_internal::ops::build_code_pred_step_graph(self, 15, step);
+        if (!state.code_pred_replay_graphs[(size_t) step]) {
+            state.code_pred_replay_failed = true;
+            return false;
+        }
+    }
+
+    for (int i = 0; i < 15; ++i) {
+        if (!ggml_backend_sched_alloc_graph(state.code_pred_replay_scheds[(size_t) i],
+                                            state.code_pred_replay_graphs[(size_t) i])) {
+            for (ggml_backend_sched_t sched : state.code_pred_replay_scheds) {
+                if (sched) {
+                    ggml_backend_sched_reset(sched);
+                }
+            }
+            state.code_pred_replay_failed = true;
+            fprintf(stderr,
+                    "  CodePred replay graph allocation failed; using dynamic graphs\n");
+            return false;
+        }
+    }
+
+    state.code_pred_replay_ready = true;
+    state.code_pred_mode = state.code_pred_device_chain_active
+        ? code_pred_graph_mode::device_chain_replay
+        : code_pred_graph_mode::legacy_replay;
+    fprintf(stderr, "  CodePred replay graphs: enabled (default)\n");
+    return true;
+}
+
+bool ensure_code_pred_supergraph(TTSTransformer & self, tts_transformer_private & impl) {
+    auto & state = impl.state;
+    if (!code_pred_replay_enabled() || !state.code_pred_supergraph_requested ||
+        state.code_pred_supergraph_failed || !state.backend ||
+        !state.hidden_bridge || !state.code_pred_tokens_bridge) {
+        return false;
+    }
+    if (state.code_pred_supergraph_ready) {
+        state.code_pred_replay_ready = true;
+        state.code_pred_mode = code_pred_graph_mode::supergraph;
+        return true;
+    }
+
+    for (ggml_backend_sched_t sched : state.code_pred_replay_scheds) {
+        if (sched) {
+            ggml_backend_sched_reset(sched);
+        }
+    }
+    state.code_pred_replay_ready = false;
+    state.code_pred_replay_graphs.clear();
+    state.code_pred_mode = code_pred_graph_mode::none;
+
+    std::vector<ggml_backend_t> backends;
+    backends.push_back(state.backend);
+    if (state.backend_cpu) {
+        backends.push_back(state.backend_cpu);
+    }
+    if (!state.code_pred_supergraph_sched) {
+        state.code_pred_supergraph_sched = ggml_backend_sched_new(
+            backends.data(), nullptr, (int) backends.size(),
+            QWEN3_TTS_CODE_PRED_MAX_NODES, false, true);
+        if (!state.code_pred_supergraph_sched) {
+            state.code_pred_supergraph_failed = true;
+            fprintf(stderr, "  CodePred supergraph scheduler initialization failed; using established path\n");
+            return false;
+        }
+    }
+
+    const auto build_start = std::chrono::high_resolution_clock::now();
+    if (!state.code_pred_supergraph) {
+        state.code_pred_supergraph = transformer_internal::ops::build_code_pred_supergraph(self);
+    }
+    const auto build_end = std::chrono::high_resolution_clock::now();
+    if (!state.code_pred_supergraph) {
+        state.code_pred_supergraph_failed = true;
+        fprintf(stderr, "  CodePred supergraph construction failed; using established path\n");
+        return false;
+    }
+
+    ggml_backend_sched_t sched = state.code_pred_supergraph_sched;
+    const auto alloc_start = std::chrono::high_resolution_clock::now();
+    const bool allocated = ggml_backend_sched_alloc_graph(sched, state.code_pred_supergraph);
+    const auto alloc_end = std::chrono::high_resolution_clock::now();
+    if (!allocated || ggml_backend_sched_get_n_splits(sched) != 1) {
+        ggml_backend_sched_reset(sched);
+        state.code_pred_supergraph_failed = true;
+        fprintf(stderr, "  CodePred supergraph allocation/single-backend validation failed; using established path\n");
+        return false;
+    }
+
+    state.code_pred_replay_ready = true;
+    state.code_pred_supergraph_ready = true;
+    state.code_pred_mode = code_pred_graph_mode::supergraph;
+    const double build_ms = std::chrono::duration<double, std::milli>(build_end - build_start).count();
+    const double alloc_ms = std::chrono::duration<double, std::milli>(alloc_end - alloc_start).count();
+    const double scratch_mib = (double) ggml_backend_sched_get_buffer_size(sched, state.backend) /
+                               (1024.0 * 1024.0);
+    fprintf(stderr,
+            "  CodePred supergraph: ready (nodes=%d, build=%.2f ms, alloc=%.2f ms, scratch=%.1f MiB)\n",
+            ggml_graph_n_nodes(state.code_pred_supergraph), build_ms, alloc_ms, scratch_mib);
+    return true;
 }
 
 } // namespace
@@ -94,6 +391,9 @@ bool transformer_internal::ops::predict_codes_autoregressive_coreml(TTSTransform
                                                                     std::vector<int32_t> & output,
                                                                     float temperature,
                                                                     int32_t top_k,
+                                                                    float top_p,
+                                                                    int64_t seed,
+                                                                    int64_t * sampling_subseq,
                                                                     int32_t trace_frame) {
     auto & impl = self.impl_;
     auto & error_msg = self.error_msg_;
@@ -109,8 +409,9 @@ bool transformer_internal::ops::predict_codes_autoregressive_coreml(TTSTransform
 
     output.resize(n_steps);
     std::vector<float> logits_data(cfg.code_pred_vocab_size);
-    std::vector<float> code_probs(cfg.code_pred_vocab_size);
     std::vector<float> seq_embd((size_t) 16 * cfg.hidden_size, 0.0f);
+    int64_t local_subseq = sampling_subseq ? *sampling_subseq : 0;
+    transformer_sampling_state sampling{resolve_sampling_seed(seed), local_subseq};
 
 #ifdef QWEN3_TTS_TIMING
     using clk = std::chrono::high_resolution_clock;
@@ -118,43 +419,20 @@ bool transformer_internal::ops::predict_codes_autoregressive_coreml(TTSTransform
 #endif
 
     auto sample_or_argmax = [&](float * logits_ptr, int32_t vocab_size) -> int32_t {
-        if (temperature <= 0.0f) {
-            return argmax_code_pred(logits_ptr, vocab_size);
+#ifdef QWEN3_TTS_TIMING
+        auto t_sample_start = clk::now();
+#endif
+        const int32_t token = transformer_sample_top_k_p(logits_ptr, vocab_size,
+                                                         temperature, top_k, top_p,
+                                                         1.0f, nullptr, 0, sampling);
+#ifdef QWEN3_TTS_TIMING
+        auto t_sample_end = clk::now();
+        if (impl->timing) {
+            impl->timing->t_code_pred_sampling_ms +=
+                std::chrono::duration<double, std::milli>(t_sample_end - t_sample_start).count();
         }
-
-        for (int32_t i = 0; i < vocab_size; ++i) {
-            logits_ptr[i] /= temperature;
-        }
-
-        if (top_k > 0 && top_k < vocab_size) {
-            std::vector<std::pair<float, int32_t>> scored(vocab_size);
-            for (int32_t i = 0; i < vocab_size; ++i) {
-                scored[i] = {logits_ptr[i], i};
-            }
-            std::partial_sort(scored.begin(), scored.begin() + top_k, scored.end(),
-                [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
-                    return a.first > b.first;
-                });
-            float threshold = scored[top_k - 1].first;
-            for (int32_t i = 0; i < vocab_size; ++i) {
-                if (logits_ptr[i] < threshold) {
-                    logits_ptr[i] = -INFINITY;
-                }
-            }
-        }
-
-        float max_logit = *std::max_element(logits_ptr, logits_ptr + vocab_size);
-        double sum = 0.0;
-        for (int32_t i = 0; i < vocab_size; ++i) {
-            code_probs[i] = expf(logits_ptr[i] - max_logit);
-            sum += code_probs[i];
-        }
-        for (int32_t i = 0; i < vocab_size; ++i) {
-            code_probs[i] = (float) (code_probs[i] / sum);
-        }
-
-        std::discrete_distribution<int32_t> dist(code_probs.begin(), code_probs.begin() + vocab_size);
-        return dist(impl->rng);
+#endif
+        return token;
     };
 
     memcpy(seq_embd.data(), hidden, (size_t) cfg.hidden_size * sizeof(float));
@@ -232,12 +510,18 @@ bool transformer_internal::ops::predict_codes_autoregressive_coreml(TTSTransform
                                                     "i32", {(int64_t) output.size()});
     }
 
+    if (sampling_subseq) {
+        *sampling_subseq = sampling.subseq;
+    }
     return true;
 }
 
 bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t codebook_0_token,
                                                   std::vector<int32_t> & output,
                                                   float temperature, int32_t top_k,
+                                                  float top_p,
+                                                  int64_t seed,
+                                                  int64_t * sampling_subseq,
                                                   int32_t trace_frame) {
     if (!impl_->model.ctx) {
         error_msg_ = "Model not loaded";
@@ -253,8 +537,8 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
     auto t0 = clk::now(), t1 = t0;
 #endif
 
-    if (impl_->use_coreml_code_predictor && impl_->coreml_code_predictor.is_loaded()) {
-        if (transformer_internal::ops::predict_codes_autoregressive_coreml(*this, hidden, codebook_0_token, output, temperature, top_k, trace_frame)) {
+    if (hidden && impl_->use_coreml_code_predictor && impl_->coreml_code_predictor.is_loaded()) {
+        if (transformer_internal::ops::predict_codes_autoregressive_coreml(*this, hidden, codebook_0_token, output, temperature, top_k, top_p, seed, sampling_subseq, trace_frame)) {
             return true;
         }
         if (impl_->skip_ggml_code_pred_layers) {
@@ -270,52 +554,128 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
         }
     }
     clear_code_pred_kv_cache();
+    const bool use_hidden_bridge = hidden == nullptr && impl_->state.hidden_bridge != nullptr;
+    if (!use_hidden_bridge && hidden == nullptr) {
+        error_msg_ = "Code predictor requires hidden input or a device hidden bridge";
+        return false;
+    }
+
+    const bool request_supergraph =
+        impl_->state.code_pred_supergraph_requested &&
+        temperature == 0.0f && use_hidden_bridge && !trace_frame_enabled;
+    impl_->state.code_pred_device_chain_active = false;
+    if (request_supergraph && ensure_code_pred_supergraph(*this, *impl_)) {
+        impl_->state.code_pred_supergraph_active = true;
+        if (!impl_->state.code_pred_supergraph_logged) {
+            fprintf(stderr, "  CodePred supergraph: enabled (greedy CUDA path)\n");
+            impl_->state.code_pred_supergraph_logged = true;
+        }
+
+        struct ggml_cgraph * gf = impl_->state.code_pred_supergraph;
+        ggml_backend_sched_t sched = impl_->state.code_pred_supergraph_sched;
+        struct ggml_tensor * inp_cb0_code = ggml_graph_get_tensor(gf, "inp_cb0_code");
+        if (!inp_cb0_code) {
+            error_msg_ = "Failed to find code predictor supergraph input";
+            return false;
+        }
+#ifdef QWEN3_TTS_TIMING
+        t0 = clk::now();
+#endif
+        ggml_backend_tensor_set(inp_cb0_code, &codebook_0_token, 0, sizeof(int32_t));
+#ifdef QWEN3_TTS_TIMING
+        t1 = clk::now();
+        if (impl_->timing) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_data_ms += dt_ms;
+            impl_->timing->t_code_pred_input_upload_ms += dt_ms;
+        }
+        t0 = clk::now();
+#endif
+        if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+            impl_->state.code_pred_replay_ready = false;
+            impl_->state.code_pred_supergraph_failed = true;
+            impl_->state.code_pred_supergraph_ready = false;
+            impl_->state.code_pred_mode = code_pred_graph_mode::none;
+            ggml_backend_sched_reset(sched);
+            error_msg_ = "Failed to compute code predictor supergraph";
+            return false;
+        }
+#ifdef QWEN3_TTS_TIMING
+        t1 = clk::now();
+        if (impl_->timing) {
+            impl_->timing->t_code_pred_compute_ms +=
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        t0 = clk::now();
+#endif
+        output.resize(15);
+        ggml_backend_tensor_get(impl_->state.code_pred_tokens_bridge, output.data(), 0,
+                                output.size() * sizeof(int32_t));
+#ifdef QWEN3_TTS_TIMING
+        t1 = clk::now();
+        if (impl_->timing) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_data_ms += dt_ms;
+            impl_->timing->t_code_pred_logits_read_ms += dt_ms;
+        }
+#endif
+        for (int32_t token : output) {
+            if (token < 0 || token >= cfg.code_pred_vocab_size) {
+                error_msg_ = "Code predictor supergraph returned an invalid token";
+                return false;
+            }
+        }
+        // Greedy decoding consumes no random subsequences.
+        return true;
+    }
+    impl_->state.code_pred_supergraph_active = false;
+    if (!request_supergraph) {
+        impl_->state.code_pred_supergraph_logged = false;
+    }
+
+    const bool use_device_chain = impl_->state.code_pred_device_chain_requested &&
+        temperature == 0.0f && impl_->state.code_pred_tokens_bridge;
+    impl_->state.code_pred_device_chain_active = use_device_chain;
+    if (use_device_chain && !impl_->state.code_pred_device_chain_logged) {
+        fprintf(stderr, "  CodePred device chain: enabled (greedy CUDA path)\n");
+        impl_->state.code_pred_device_chain_logged = true;
+    } else if (!use_device_chain) {
+        impl_->state.code_pred_device_chain_logged = false;
+    }
+    const bool use_replay_graphs =
+        ensure_code_pred_replay_graphs(*this, *impl_, use_hidden_bridge);
+    const bool use_dedicated_schedulers =
+        !use_replay_graphs && reserve_code_pred_dedicated_schedulers(*this, *impl_, use_hidden_bridge);
+    ggml_backend_sched_t code_pred_prefill_sched = use_replay_graphs
+        ? impl_->state.code_pred_replay_scheds[0]
+        : (use_dedicated_schedulers ? impl_->state.code_pred_prefill_sched : impl_->state.sched);
+    ggml_backend_sched_t code_pred_step_sched = use_dedicated_schedulers
+        ? impl_->state.code_pred_step_sched
+        : impl_->state.sched;
 
     output.resize(15);
     std::vector<float> logits_data(cfg.code_pred_vocab_size);
-    std::vector<float> code_probs(cfg.code_pred_vocab_size);
+    int64_t local_subseq = sampling_subseq ? *sampling_subseq : 0;
+    transformer_sampling_state sampling{resolve_sampling_seed(seed), local_subseq};
 
     auto sample_or_argmax = [&](float * logits_ptr, int32_t vocab_size) -> int32_t {
-        if (temperature <= 0.0f) {
-            return argmax_code_pred(logits_ptr, vocab_size);
+#ifdef QWEN3_TTS_TIMING
+        auto t_sample_start = clk::now();
+#endif
+        const int32_t token = transformer_sample_top_k_p(logits_ptr, vocab_size,
+                                                         temperature, top_k, top_p,
+                                                         1.0f, nullptr, 0, sampling);
+#ifdef QWEN3_TTS_TIMING
+        auto t_sample_end = clk::now();
+        if (impl_->timing) {
+            impl_->timing->t_code_pred_sampling_ms +=
+                std::chrono::duration<double, std::milli>(t_sample_end - t_sample_start).count();
         }
-        for (int32_t i = 0; i < vocab_size; ++i) {
-            logits_ptr[i] /= temperature;
-        }
-        if (top_k > 0 && top_k < vocab_size) {
-            std::vector<std::pair<float, int32_t>> scored(vocab_size);
-            for (int32_t i = 0; i < vocab_size; ++i) {
-                scored[i] = {logits_ptr[i], i};
-            }
-            std::partial_sort(scored.begin(), scored.begin() + top_k, scored.end(),
-                [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
-                    return a.first > b.first;
-                });
-            float threshold = scored[top_k - 1].first;
-            for (int32_t i = 0; i < vocab_size; ++i) {
-                if (logits_ptr[i] < threshold) {
-                    logits_ptr[i] = -INFINITY;
-                }
-            }
-        }
-        float max_logit = *std::max_element(logits_ptr, logits_ptr + vocab_size);
-        double sum = 0.0;
-        for (int32_t i = 0; i < vocab_size; ++i) {
-            code_probs[i] = expf(logits_ptr[i] - max_logit);
-            sum += code_probs[i];
-        }
-        for (int32_t i = 0; i < vocab_size; ++i) {
-            code_probs[i] = (float) (code_probs[i] / sum);
-        }
-        std::discrete_distribution<int32_t> dist(code_probs.begin(), code_probs.begin() + vocab_size);
-        return dist(impl_->rng);
+#endif
+        return token;
     };
 
-    std::vector<float> cb0_embd(cfg.hidden_size);
-    if (!transformer_internal::ops::lookup_single_embedding_row(*this, impl_->model.codec_embd, codebook_0_token, cb0_embd.data())) {
-        return false;
-    }
-    if (trace_frame_enabled) {
+    if (trace_frame_enabled && hidden) {
         char hidden_name[128];
         snprintf(hidden_name, sizeof(hidden_name),
                  "frame%03d_codepred_input_hidden.f32.bin", trace_frame);
@@ -323,6 +683,11 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
                                                     (size_t) cfg.hidden_size, "f32",
                                                     {(int64_t) cfg.hidden_size});
 
+        std::vector<float> cb0_embd(cfg.hidden_size);
+        if (!transformer_internal::ops::lookup_single_embedding_row(*this, impl_->model.codec_embd,
+                                                                    codebook_0_token, cb0_embd.data())) {
+            return false;
+        }
         char embd_name[128];
         snprintf(embd_name, sizeof(embd_name),
                  "frame%03d_codepred_input_cb0_embd.f32.bin", trace_frame);
@@ -343,35 +708,48 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        struct ggml_cgraph * gf = transformer_internal::ops::build_code_pred_prefill_graph(*this);
+        struct ggml_cgraph * gf = use_replay_graphs
+            ? impl_->state.code_pred_replay_graphs[0]
+            : transformer_internal::ops::build_code_pred_prefill_graph(*this, use_hidden_bridge);
+        maybe_log_code_pred_graph_stats(*impl_, gf, 0, "prefill");
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_graph_build_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing && !use_replay_graphs) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_graph_build_ms += dt_ms;
+            impl_->timing->t_code_pred_prefill_graph_build_ms += dt_ms;
+        }
 #endif
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        if (!ggml_backend_sched_alloc_graph(impl_->state.sched, gf)) {
-            error_msg_ = "Failed to allocate code predictor prefill graph";
-            return false;
+        if (!use_replay_graphs) {
+            if (!ggml_backend_sched_alloc_graph(code_pred_prefill_sched, gf)) {
+                error_msg_ = "Failed to allocate code predictor prefill graph";
+                return false;
+            }
         }
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_graph_alloc_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing && !use_replay_graphs) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_graph_alloc_ms += dt_ms;
+            impl_->timing->t_code_pred_prefill_graph_alloc_ms += dt_ms;
+        }
 #endif
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
         struct ggml_tensor * inp_hidden = ggml_graph_get_tensor(gf, "inp_hidden");
-        if (inp_hidden) {
+        if (inp_hidden && hidden) {
             ggml_backend_tensor_set(inp_hidden, hidden, 0, cfg.hidden_size * sizeof(float));
         }
 
-        struct ggml_tensor * inp_cb0_embd = ggml_graph_get_tensor(gf, "inp_cb0_embd");
-        if (inp_cb0_embd) {
-            ggml_backend_tensor_set(inp_cb0_embd, cb0_embd.data(), 0, cfg.hidden_size * sizeof(float));
+        struct ggml_tensor * inp_cb0_code = ggml_graph_get_tensor(gf, "inp_cb0_code");
+        if (inp_cb0_code) {
+            ggml_backend_tensor_set(inp_cb0_code, &codebook_0_token, 0, sizeof(int32_t));
         }
 
         struct ggml_tensor * inp_pos = ggml_graph_get_tensor(gf, "inp_pos");
@@ -385,36 +763,75 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
             int32_t positions[8] = {0, 1, 0, 1, 0, 1, 0, 0};
             ggml_backend_tensor_set(inp_mrope_pos, positions, 0, 8 * sizeof(int32_t));
         }
+
+        struct ggml_tensor * inp_mask = ggml_graph_get_tensor(gf, "inp_mask");
+        if (inp_mask) {
+            if (!ensure_code_pred_static_masks(impl_->state)) {
+                error_msg_ = "Failed to initialize code predictor masks";
+                if (!use_replay_graphs) {
+                    ggml_backend_sched_reset(code_pred_prefill_sched);
+                }
+                return false;
+            }
+            ggml_backend_tensor_set(inp_mask, impl_->state.code_pred_prefill_mask.data(), 0,
+                                    impl_->state.code_pred_prefill_mask.size() * sizeof(ggml_fp16_t));
+        }
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_data_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_data_ms += dt_ms;
+            impl_->timing->t_code_pred_prefill_data_ms += dt_ms;
+            impl_->timing->t_code_pred_input_upload_ms += dt_ms;
+        }
 #endif
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        if (ggml_backend_sched_graph_compute(impl_->state.sched, gf) != GGML_STATUS_SUCCESS) {
+        if (ggml_backend_sched_graph_compute(code_pred_prefill_sched, gf) != GGML_STATUS_SUCCESS) {
             error_msg_ = "Failed to compute code predictor prefill graph";
-            ggml_backend_sched_reset(impl_->state.sched);
+            if (use_replay_graphs) {
+                impl_->state.code_pred_replay_ready = false;
+                impl_->state.code_pred_replay_failed = true;
+            }
+            ggml_backend_sched_reset(code_pred_prefill_sched);
             return false;
         }
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_compute_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_compute_ms += dt_ms;
+            impl_->timing->t_code_pred_prefill_compute_ms += dt_ms;
+        }
 #endif
 
         struct ggml_tensor * logits = ggml_graph_get_tensor(gf, "logits");
         if (!logits) {
             error_msg_ = "Failed to find logits tensor in prefill";
-            ggml_backend_sched_reset(impl_->state.sched);
+            if (!use_replay_graphs) {
+                ggml_backend_sched_reset(code_pred_prefill_sched);
+            }
             return false;
         }
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        ggml_backend_tensor_get(logits, logits_data.data(), 0,
-                                cfg.code_pred_vocab_size * sizeof(float));
+        if (!use_device_chain || trace_frame_enabled) {
+            ggml_backend_tensor_get(logits, logits_data.data(), 0,
+                                    cfg.code_pred_vocab_size * sizeof(float));
+        }
+#ifdef QWEN3_TTS_TIMING
+        t1 = clk::now();
+        if (impl_->timing && (!use_device_chain || trace_frame_enabled)) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_data_ms += dt_ms;
+            impl_->timing->t_code_pred_prefill_data_ms += dt_ms;
+            impl_->timing->t_code_pred_logits_read_ms += dt_ms;
+        }
+#endif
 
         if (trace_frame_enabled && 0 < trace_cfg.max_code_steps) {
             char logits_name[128];
@@ -425,12 +842,24 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
                                                         {(int64_t) cfg.code_pred_vocab_size});
         }
 
-        output[0] = sample_or_argmax(logits_data.data(), cfg.code_pred_vocab_size);
+        if (!use_device_chain) {
+            output[0] = sample_or_argmax(logits_data.data(), cfg.code_pred_vocab_size);
+        }
 
-        ggml_backend_sched_reset(impl_->state.sched);
+#ifdef QWEN3_TTS_TIMING
+        t0 = clk::now();
+#endif
+        if (!use_replay_graphs) {
+            ggml_backend_sched_reset(code_pred_prefill_sched);
+        }
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_data_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing && !use_replay_graphs) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_data_ms += dt_ms;
+            impl_->timing->t_code_pred_prefill_data_ms += dt_ms;
+            impl_->timing->t_code_pred_sched_reset_ms += dt_ms;
+        }
         if (impl_->timing) impl_->timing->t_code_pred_prefill_ms += std::chrono::duration<double, std::milli>(t1 - t_pf_start).count();
 #endif
     }
@@ -438,47 +867,53 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
 #ifdef QWEN3_TTS_TIMING
     auto t_steps_start = clk::now();
 #endif
-    if (impl_->state.code_pred_mask.size() != (size_t) impl_->state.code_pred_cache.n_ctx) {
-        impl_->state.code_pred_mask.resize((size_t) impl_->state.code_pred_cache.n_ctx);
-    }
-    std::fill(impl_->state.code_pred_mask.begin(), impl_->state.code_pred_mask.end(), ggml_fp32_to_fp16(-INFINITY));
-    const ggml_fp16_t zero_fp16 = ggml_fp32_to_fp16(0.0f);
-    for (int i = 0; i <= 2 && i < impl_->state.code_pred_cache.n_ctx; ++i) {
-        impl_->state.code_pred_mask[(size_t) i] = zero_fp16;
-    }
-
     for (int step = 1; step < 15; ++step) {
         int32_t n_past = step + 1;
-        if (n_past < impl_->state.code_pred_cache.n_ctx) {
-            impl_->state.code_pred_mask[(size_t) n_past] = zero_fp16;
-        }
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        struct ggml_cgraph * gf = transformer_internal::ops::build_code_pred_step_graph(*this, n_past, step);
+        struct ggml_cgraph * gf = use_replay_graphs
+            ? impl_->state.code_pred_replay_graphs[(size_t) step]
+            : transformer_internal::ops::build_code_pred_step_graph(*this, n_past, step);
+        char graph_label[16];
+        snprintf(graph_label, sizeof(graph_label), "step%02d", step);
+        maybe_log_code_pred_graph_stats(*impl_, gf, step, graph_label);
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_graph_build_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing && !use_replay_graphs) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_graph_build_ms += dt_ms;
+            impl_->timing->t_code_pred_steps_graph_build_ms += dt_ms;
+        }
 #endif
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        if (!ggml_backend_sched_alloc_graph(impl_->state.sched, gf)) {
-            error_msg_ = "Failed to allocate code predictor step graph";
-            return false;
+        ggml_backend_sched_t step_sched = use_replay_graphs
+            ? impl_->state.code_pred_replay_scheds[(size_t) step]
+            : code_pred_step_sched;
+        if (!use_replay_graphs) {
+            if (!ggml_backend_sched_alloc_graph(step_sched, gf)) {
+                error_msg_ = "Failed to allocate code predictor step graph";
+                return false;
+            }
         }
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_graph_alloc_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing && !use_replay_graphs) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_graph_alloc_ms += dt_ms;
+            impl_->timing->t_code_pred_steps_graph_alloc_ms += dt_ms;
+        }
 #endif
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
         struct ggml_tensor * inp_hidden = ggml_graph_get_tensor(gf, "inp_hidden");
-        if (inp_hidden) {
+        if (inp_hidden && hidden) {
             ggml_backend_tensor_set(inp_hidden, hidden, 0, cfg.hidden_size * sizeof(float));
         }
 
@@ -502,39 +937,66 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
 
         struct ggml_tensor * inp_mask = ggml_graph_get_tensor(gf, "inp_mask");
         if (inp_mask) {
-            ggml_backend_tensor_set(inp_mask, impl_->state.code_pred_mask.data(), 0,
-                                    impl_->state.code_pred_cache.n_ctx * sizeof(ggml_fp16_t));
+            const size_t n_ctx = (size_t) impl_->state.code_pred_cache.n_ctx;
+            const ggml_fp16_t * mask = impl_->state.code_pred_step_masks.data() + (size_t) step * n_ctx;
+            ggml_backend_tensor_set(inp_mask, mask, 0, n_ctx * sizeof(ggml_fp16_t));
         }
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_data_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_data_ms += dt_ms;
+            impl_->timing->t_code_pred_steps_data_ms += dt_ms;
+            impl_->timing->t_code_pred_input_upload_ms += dt_ms;
+        }
 #endif
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        if (ggml_backend_sched_graph_compute(impl_->state.sched, gf) != GGML_STATUS_SUCCESS) {
+        if (ggml_backend_sched_graph_compute(step_sched, gf) != GGML_STATUS_SUCCESS) {
             error_msg_ = "Failed to compute code predictor step graph";
-            ggml_backend_sched_reset(impl_->state.sched);
+            if (use_replay_graphs) {
+                impl_->state.code_pred_replay_ready = false;
+                impl_->state.code_pred_replay_failed = true;
+            }
+            ggml_backend_sched_reset(step_sched);
             return false;
         }
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_compute_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_compute_ms += dt_ms;
+            impl_->timing->t_code_pred_steps_compute_ms += dt_ms;
+        }
 #endif
 
         struct ggml_tensor * logits = ggml_graph_get_tensor(gf, "logits");
         if (!logits) {
             error_msg_ = "Failed to find logits tensor";
-            ggml_backend_sched_reset(impl_->state.sched);
+            if (!use_replay_graphs) {
+                ggml_backend_sched_reset(step_sched);
+            }
             return false;
         }
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        ggml_backend_tensor_get(logits, logits_data.data(), 0,
-                                cfg.code_pred_vocab_size * sizeof(float));
+        if (!use_device_chain || trace_frame_enabled) {
+            ggml_backend_tensor_get(logits, logits_data.data(), 0,
+                                    cfg.code_pred_vocab_size * sizeof(float));
+        }
+#ifdef QWEN3_TTS_TIMING
+        t1 = clk::now();
+        if (impl_->timing && (!use_device_chain || trace_frame_enabled)) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_data_ms += dt_ms;
+            impl_->timing->t_code_pred_steps_data_ms += dt_ms;
+            impl_->timing->t_code_pred_logits_read_ms += dt_ms;
+        }
+#endif
 
         if (trace_frame_enabled && step < trace_cfg.max_code_steps) {
             char logits_name[128];
@@ -545,13 +1007,30 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
                                                         {(int64_t) cfg.code_pred_vocab_size});
         }
 
-        output[step] = sample_or_argmax(logits_data.data(), cfg.code_pred_vocab_size);
+        if (!use_device_chain) {
+            output[step] = sample_or_argmax(logits_data.data(), cfg.code_pred_vocab_size);
+        }
 
-        ggml_backend_sched_reset(impl_->state.sched);
+#ifdef QWEN3_TTS_TIMING
+        t0 = clk::now();
+#endif
+        if (!use_replay_graphs) {
+            ggml_backend_sched_reset(step_sched);
+        }
 #ifdef QWEN3_TTS_TIMING
         t1 = clk::now();
-        if (impl_->timing) impl_->timing->t_code_pred_data_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (impl_->timing && !use_replay_graphs) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            impl_->timing->t_code_pred_data_ms += dt_ms;
+            impl_->timing->t_code_pred_steps_data_ms += dt_ms;
+            impl_->timing->t_code_pred_sched_reset_ms += dt_ms;
+        }
 #endif
+    }
+
+    if (use_device_chain) {
+        ggml_backend_tensor_get(impl_->state.code_pred_tokens_bridge, output.data(), 0,
+                                output.size() * sizeof(int32_t));
     }
 #ifdef QWEN3_TTS_TIMING
     if (impl_->timing) impl_->timing->t_code_pred_steps_ms += std::chrono::duration<double, std::milli>(clk::now() - t_steps_start).count();
@@ -565,6 +1044,9 @@ bool TTSTransformer::predict_codes_autoregressive(const float * hidden, int32_t 
                                                     "i32", {(int64_t) output.size()});
     }
 
+    if (sampling_subseq) {
+        *sampling_subseq = sampling.subseq;
+    }
     return true;
 }
 

@@ -18,8 +18,12 @@ bool AudioTokenizerEncoder::load_model(const std::string & model_path) {
         return false;
     }
 
-    model.config.sample_rate = loader.get_u32("qwen3-tts.speaker_encoder.sample_rate", 24000);
-    model.config.embedding_dim = loader.get_u32("qwen3-tts.speaker_encoder.embedding_length", 1024);
+    model.config.sample_rate = loader.get_u32(
+        "qwen3-tts.speaker_encoder.sample_rate",
+        loader.get_u32("qwen3-tts.spk_enc.sample_rate", 24000));
+    model.config.embedding_dim = loader.get_u32(
+        "qwen3-tts.speaker_encoder.embedding_length",
+        loader.get_u32("qwen3-tts.spk_enc.embedding_length", 1024));
 
     const int64_t n_tensors = loader.get_n_tensors();
     int spk_tensor_count = 0;
@@ -122,7 +126,8 @@ bool AudioTokenizerEncoder::load_model(const std::string & model_path) {
     }
 
     if (!load_tensor_data_from_file(model_path, gguf_ctx, model.ctx,
-                                    model.tensors, model.buffer, error_msg_)) {
+                                    model.tensors, model.buffer, error_msg_,
+                                    get_preferred_backend_type())) {
         return false;
     }
 
@@ -135,7 +140,7 @@ bool AudioTokenizerEncoder::load_model(const std::string & model_path) {
     fprintf(stderr, "  AudioTokenizerEncoder backend: %s\n", device_name);
 
     if (device && ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-        state.backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        state.backend_cpu = init_cpu_backend("AudioTokenizerEncoder fallback", &error_msg_);
         if (!state.backend_cpu) {
             error_msg_ = "Failed to initialize CPU fallback backend for AudioTokenizerEncoder";
             return false;

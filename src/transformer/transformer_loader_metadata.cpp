@@ -93,11 +93,13 @@ bool transformer_internal::ops::parse_config(TTSTransformer & self, struct gguf_
     // GGUFs use "qwen3-tts" with llama-convention names (embedding_length, block_count, ...).
     // Accept both: the original keys stay first, so existing models are read exactly as before.
     cfg.text_vocab_size = get_u32_any({
+        "qwen3-tts.talker.text_vocab_size",
         "qwen3-tts.text.vocab_size",
         "qwen3-tts.text_vocab_size",
         "qwen3tts.talker.text_vocab_size",
     }, 151936);
     cfg.text_embd_dim = get_u32_any({
+        "qwen3-tts.talker.text_hidden_size",
         "qwen3-tts.text.embedding_dim",
         "qwen3-tts.text_hidden_size",
         "qwen3tts.talker.text_hidden_size",
@@ -144,6 +146,7 @@ bool transformer_internal::ops::parse_config(TTSTransformer & self, struct gguf_
     }, 1000000.0f);
 
     cfg.codec_vocab_size = get_u32_any({
+        "qwen3-tts.talker.vocab_size",
         "qwen3-tts.talker.codec_vocab_size",
         "qwen3-tts.vocab_size",
         "qwen3tts.talker.vocab_size",
@@ -155,6 +158,7 @@ bool transformer_internal::ops::parse_config(TTSTransformer & self, struct gguf_
     }, 16);
 
     cfg.code_pred_layers = get_u32_any({
+        "qwen3-tts.code_pred.block_count",
         "qwen3-tts.code_pred.layer_count",
         "qwen3-tts.code_predictor.layer_count",
         "qwen3tts.code_pred.n_layers",
@@ -224,18 +228,21 @@ bool transformer_internal::ops::parse_config(TTSTransformer & self, struct gguf_
     }, 2150);
 
     cfg.tts_bos_token_id = get_u32_any({
+        "qwen3-tts.text.tts_bos_id",
         "qwen3-tts.tts_bos_token_id",
         "qwen3-tts.tts.bos_token_id",
         "qwen3-tts.tts.bos_id",
         "qwen3tts.tts_bos_token_id",
     }, 151672);
     cfg.tts_eos_token_id = get_u32_any({
+        "qwen3-tts.text.tts_eos_id",
         "qwen3-tts.tts_eos_token_id",
         "qwen3-tts.tts.eos_token_id",
         "qwen3-tts.tts.eos_id",
         "qwen3tts.tts_eos_token_id",
     }, 151673);
     cfg.tts_pad_token_id = get_u32_any({
+        "qwen3-tts.text.tts_pad_id",
         "qwen3-tts.tts_pad_token_id",
         "qwen3-tts.tts.pad_token_id",
         "qwen3-tts.tts.pad_id",
@@ -270,6 +277,7 @@ bool transformer_internal::ops::parse_config(TTSTransformer & self, struct gguf_
     }, 2050);
 
     cfg.tts_model_type = transformer_internal::normalize_speaker_name(get_str_any({
+        "qwen3-tts.model_type",
         "qwen3-tts.tts_model_type",
         "qwen3tts.tts_model_type",
     }, "base"));
@@ -349,6 +357,47 @@ bool transformer_internal::ops::parse_config(TTSTransformer & self, struct gguf_
 
             cfg.speaker_id_map[transformer_internal::normalize_speaker_name(raw_name)] = spk_id;
         }
+    }
+
+    if (cfg.speaker_id_map.empty()) {
+        const int64_t names_idx = gguf_find_key(ctx, "qwen3-tts.codec.speaker_names");
+        const int64_t ids_idx = gguf_find_key(ctx, "qwen3-tts.codec.speaker_ids");
+        if (names_idx >= 0 && ids_idx >= 0 &&
+            gguf_get_kv_type(ctx, names_idx) == GGUF_TYPE_ARRAY &&
+            gguf_get_kv_type(ctx, ids_idx) == GGUF_TYPE_ARRAY &&
+            gguf_get_arr_type(ctx, names_idx) == GGUF_TYPE_STRING) {
+            const size_t n_names = gguf_get_arr_n(ctx, names_idx);
+            const size_t n_ids = gguf_get_arr_n(ctx, ids_idx);
+            const size_t n = std::min(n_names, n_ids);
+            const enum gguf_type id_arr_type = gguf_get_arr_type(ctx, ids_idx);
+            const void * id_data = gguf_get_arr_data(ctx, ids_idx);
+
+            for (size_t i = 0; i < n; ++i) {
+                const char * raw_name = gguf_get_arr_str(ctx, names_idx, i);
+                if (!raw_name || raw_name[0] == '\0') {
+                    continue;
+                }
+
+                int32_t spk_id = -1;
+                if (id_arr_type == GGUF_TYPE_INT32 && id_data) {
+                    spk_id = ((const int32_t *) id_data)[i];
+                } else if (id_arr_type == GGUF_TYPE_UINT32 && id_data) {
+                    spk_id = (int32_t) ((const uint32_t *) id_data)[i];
+                } else {
+                    continue;
+                }
+                if (spk_id < 0) {
+                    continue;
+                }
+
+                cfg.speaker_id_map[transformer_internal::normalize_speaker_name(raw_name)] = spk_id;
+            }
+        }
+    }
+
+    if (cfg.tts_model_type == "base" && !cfg.speaker_id_map.empty()) {
+        cfg.tts_model_type = "custom_voice";
+        fprintf(stderr, "  TTS model type inferred from speaker metadata: %s\n", cfg.tts_model_type.c_str());
     }
 
     if (!cfg.speaker_id_map.empty()) {

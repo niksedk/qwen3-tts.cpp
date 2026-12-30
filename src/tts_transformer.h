@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -74,6 +75,12 @@ struct tts_transformer_config {
     std::map<std::string, int32_t> speaker_id_map;
 };
 
+// Called once per generated, non-thinking audio frame.
+// Return false to abort generation.
+using tts_code_frame_callback_t = std::function<bool(const int32_t * frame_codes,
+                                                     int32_t n_codebooks,
+                                                     int32_t frame_index)>;
+
 // TTS Transformer class
 class TTSTransformer {
 public:
@@ -140,6 +147,9 @@ public:
                                        std::vector<int32_t> & output,
                                        float temperature = 0.9f,
                                        int32_t top_k = 50,
+                                       float top_p = 1.0f,
+                                       int64_t seed = -1,
+                                       int64_t * sampling_subseq = nullptr,
                                        int32_t trace_frame = -1);
     
     // Generate speech codes autoregressively
@@ -150,12 +160,20 @@ public:
     bool generate(const int32_t * text_tokens, int32_t n_tokens,
                   const float * speaker_embd, int32_t max_len,
                   std::vector<int32_t> & output,
-                  int32_t language_id = 2050,
+                  int32_t language_id = -1,
                   float repetition_penalty = 1.05f,
                   float temperature = 0.9f,
                   int32_t top_k = 50,
+                  float top_p = 1.0f,
+                  int64_t seed = -1,
                   const int32_t * instruct_tokens = nullptr,
-                  int32_t n_instruct_tokens = 0);
+                  int32_t n_instruct_tokens = 0,
+                  const int32_t * reference_tokens = nullptr,
+                  int32_t n_reference_tokens = 0,
+                  const int32_t * reference_codes = nullptr,
+                  int32_t n_reference_frames = 0,
+                  int32_t n_reference_codebooks = 0,
+                  const tts_code_frame_callback_t * frame_callback = nullptr);
     
     const tts_transformer_config & get_config() const;
     
@@ -176,6 +194,17 @@ public:
     
 private:
     friend struct transformer_internal::ops;
+
+    bool forward_prefill_internal(const float * prefill_embd, int32_t n_tokens,
+                                  int32_t n_past, std::vector<float> * output,
+                                  std::vector<float> * logits_out);
+    bool forward_step_internal(const float * step_embd,
+                               const int32_t * frame_codes,
+                               const float * overlay_embd,
+                               int32_t n_past,
+                               std::vector<float> & output,
+                               std::vector<float> * hidden_out,
+                               bool read_hidden);
 
     std::unique_ptr<tts_transformer_private> impl_;
     std::string error_msg_;

@@ -54,6 +54,9 @@ if(QWEN3_TTS_EMBED_GGML)
     endif()
     set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    if(MSVC)
+        set(MATH_LIBRARY "" CACHE STRING "MSVC does not need libm" FORCE)
+    endif()
     add_subdirectory("${GGML_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml")
 endif()
 
@@ -76,6 +79,9 @@ function(qwen3_link_ggml target_name)
         elseif(NOT GGML_BACKEND_DL)
             target_link_libraries(${target_name} PUBLIC ggml-cpu)
         endif()
+    endif()
+    if(QWEN3_TTS_CUDA)
+        target_compile_definitions(${target_name} PUBLIC QWEN3_TTS_CUDA_ENABLED)
     endif()
 endfunction()
 
@@ -148,6 +154,18 @@ target_include_directories(audio_tokenizer_encoder PUBLIC
 qwen3_link_ggml(audio_tokenizer_encoder)
 target_link_libraries(audio_tokenizer_encoder PUBLIC Threads::Threads)
 
+# Speech tokenizer encoder library (GGML-based Qwen3 12Hz audio -> codes)
+add_library(speech_tokenizer_encoder STATIC
+    src/speech_tokenizer_encoder.cpp
+    src/gguf_loader.cpp
+)
+target_include_directories(speech_tokenizer_encoder PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${GGML_DIR}/include
+)
+qwen3_link_ggml(speech_tokenizer_encoder)
+target_link_libraries(speech_tokenizer_encoder PUBLIC Threads::Threads)
+
 # Audio tokenizer decoder library (GGML-based)
 add_library(audio_tokenizer_decoder STATIC
     src/decoder/decoder_cache.cpp
@@ -162,11 +180,16 @@ target_include_directories(audio_tokenizer_decoder PUBLIC
     ${GGML_DIR}/include
 )
 qwen3_link_ggml(audio_tokenizer_decoder)
+if(GGML_VULKAN)
+    # Keep the vocoder on CPU for Vulkan builds (unsupported decoder operations).
+    target_compile_definitions(audio_tokenizer_decoder PRIVATE QWEN3_TTS_CPU_DECODER)
+endif()
 target_link_libraries(audio_tokenizer_decoder PUBLIC Threads::Threads)
 
 # Qwen3 TTS library (full pipeline)
 add_library(qwen3_tts STATIC
     src/common/audio_io.cpp
+    src/common/icl_prompt_io.cpp
     src/common/speaker_embedding_io.cpp
     src/pipeline/pipeline_models.cpp
     src/pipeline/pipeline_runtime.cpp
@@ -181,6 +204,7 @@ target_link_libraries(qwen3_tts PUBLIC
     text_tokenizer
     tts_transformer
     audio_tokenizer_encoder
+    speech_tokenizer_encoder
     audio_tokenizer_decoder
     Threads::Threads
 )
@@ -206,7 +230,7 @@ if(WIN32)
 endif()
 
 # Install targets
-install(TARGETS text_tokenizer tts_transformer audio_tokenizer_encoder audio_tokenizer_decoder qwen3_tts qwen3-tts-server
+install(TARGETS text_tokenizer tts_transformer audio_tokenizer_encoder speech_tokenizer_encoder audio_tokenizer_decoder qwen3_tts qwen3-tts-server
     ARCHIVE DESTINATION lib
     RUNTIME DESTINATION bin
 )
@@ -215,6 +239,7 @@ install(FILES
     src/text_tokenizer.h
     src/tts_transformer.h
     src/coreml_code_predictor.h
+    src/speech_tokenizer_encoder.h
     src/audio_tokenizer_encoder.h
     src/audio_tokenizer_decoder.h
     src/qwen3_tts.h

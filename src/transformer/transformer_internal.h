@@ -28,6 +28,9 @@ struct ops {
                                                     std::vector<int32_t> & output,
                                                     float temperature,
                                                     int32_t top_k,
+                                                    float top_p,
+                                                    int64_t seed,
+                                                    int64_t * sampling_subseq,
                                                     int32_t trace_frame);
 
     static bool build_prefill_graph(TTSTransformer & self,
@@ -39,10 +42,17 @@ struct ops {
                                     std::vector<float> & trailing_text_hidden,
                                     std::vector<float> & tts_pad_embed,
                                     const int32_t * instruct_tokens = nullptr,
-                                    int32_t n_instruct_tokens = 0);
+                                    int32_t n_instruct_tokens = 0,
+                                    const int32_t * reference_tokens = nullptr,
+                                    int32_t n_reference_tokens = 0,
+                                    const int32_t * reference_codes = nullptr,
+                                    int32_t n_reference_frames = 0,
+                                    int32_t n_reference_codebooks = 0);
 
     static struct ggml_cgraph * build_prefill_forward_graph(TTSTransformer & self, int32_t n_tokens, int32_t n_past);
-    static struct ggml_cgraph * build_step_graph(TTSTransformer & self, int32_t n_past);
+    static struct ggml_cgraph * build_step_graph(TTSTransformer & self, int32_t n_past,
+                                                 bool use_frame_codes = false,
+                                                 std::vector<uint8_t> * meta_override = nullptr);
     static bool project_text_tokens(TTSTransformer & self,
                                     const int32_t * text_tokens,
                                     int32_t n_tokens,
@@ -60,7 +70,9 @@ struct ops {
                                             float * out_row);
     static struct ggml_cgraph * build_code_pred_graph(TTSTransformer & self, int32_t n_prev_codes);
     static struct ggml_cgraph * build_code_pred_step_graph(TTSTransformer & self, int32_t n_past, int32_t generation_step);
-    static struct ggml_cgraph * build_code_pred_prefill_graph(TTSTransformer & self);
+    static struct ggml_cgraph * build_code_pred_prefill_graph(TTSTransformer & self,
+                                                              bool use_hidden_bridge = false);
+    static struct ggml_cgraph * build_code_pred_supergraph(TTSTransformer & self);
     static void maybe_reserve_scheduler_graphs(TTSTransformer & self, int32_t prefill_len, int32_t required_ctx);
     static bool parse_config(TTSTransformer & self, struct gguf_context * ctx);
     static bool create_tensors(TTSTransformer & self, struct gguf_context * ctx);

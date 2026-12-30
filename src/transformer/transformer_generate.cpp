@@ -1,27 +1,42 @@
 #include "tts_transformer.h"
 #include "transformer/transformer_state_internal.h"
 #include "transformer/transformer_internal.h"
+#include "transformer/transformer_sampling.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <unordered_set>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
 
 namespace qwen3_tts {
 
 namespace {
 
-int32_t argmax_generate(const float * data, int32_t n) {
-    int32_t max_idx = 0;
-    float max_val = data[0];
-    for (int32_t i = 1; i < n; ++i) {
-        if (data[i] > max_val) {
-            max_val = data[i];
-            max_idx = i;
-        }
-    }
-    return max_idx;
+bool is_cuda_backend(ggml_backend_t backend) {
+    ggml_backend_dev_t device = backend ? ggml_backend_get_device(backend) : nullptr;
+    const char * name = device ? ggml_backend_dev_name(device) : nullptr;
+    return name && std::strstr(name, "CUDA") != nullptr;
 }
+
+bool device_chain_legacy_forced() {
+    const char * value = std::getenv("QWEN3_TTS_CODE_PRED_DEVICE_CHAIN");
+    return value && value[0] == '0';
+}
+
+bool code_pred_supergraph_legacy_forced() {
+    const char * value = std::getenv("QWEN3_TTS_CODE_PRED_SUPERGRAPH");
+    return value && value[0] == '0';
+}
+
+bool icl_prefill_cache_legacy_forced() {
+    const char * value = std::getenv("QWEN3_TTS_ICL_PREFILL_CACHE");
+    return value && value[0] == '0';
+}
+
+constexpr int32_t code_pred_device_chain_min_frames = 64;
+constexpr int32_t code_pred_device_chain_hidden_size = 1024;
 
 } // namespace
 
@@ -32,8 +47,16 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
                               float repetition_penalty,
                               float temperature,
                               int32_t top_k,
+                              float top_p,
+                              int64_t seed,
                               const int32_t * instruct_tokens,
-                              int32_t n_instruct_tokens) {
+                              int32_t n_instruct_tokens,
+                              const int32_t * reference_tokens,
+                              int32_t n_reference_tokens,
+                              const int32_t * reference_codes,
+                              int32_t n_reference_frames,
+                              int32_t n_reference_codebooks,
+                              const tts_code_frame_callback_t * frame_callback) {
 #ifdef QWEN3_TTS_TIMING
     using clk = std::chrono::high_resolution_clock;
     tts_timing timing = {};
@@ -79,7 +102,10 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
 #endif
     if (!transformer_internal::ops::build_prefill_graph(*this, text_tokens, n_tokens, speaker_embd, language_id,
                              prefill_embd, trailing_text_hidden, tts_pad_embed,
-                             instruct_tokens, n_instruct_tokens)) {
+                             instruct_tokens, n_instruct_tokens,
+                             reference_tokens, n_reference_tokens,
+                             reference_codes, n_reference_frames,
+                             n_reference_codebooks)) {
         return false;
     }
 #ifdef QWEN3_TTS_TIMING
@@ -89,6 +115,10 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
 
     const int32_t prefill_len = (int32_t) (prefill_embd.size() / cfg.hidden_size);
     const int32_t trailing_len = (int32_t) (trailing_text_hidden.size() / cfg.hidden_size);
+#ifdef QWEN3_TTS_TIMING
+    timing.n_prefill_tokens = prefill_len;
+    timing.n_trailing_tokens = trailing_len;
+#endif
 
     if (trace_cfg.enabled) {
         transformer_internal::debug_trace_write_text_line(trace_cfg, "prefill_len=" + std::to_string(prefill_len));
@@ -120,16 +150,69 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
             return false;
         }
     }
+    impl_->state.code_pred_device_chain_requested =
+        !device_chain_legacy_forced() &&
+        temperature == 0.0f &&
+        max_len >= code_pred_device_chain_min_frames &&
+        cfg.hidden_size == code_pred_device_chain_hidden_size &&
+        is_cuda_backend(impl_->state.backend) &&
+        impl_->state.code_pred_tokens_bridge;
+    impl_->state.code_pred_device_chain_active = false;
+    impl_->state.code_pred_supergraph_requested =
+        !code_pred_supergraph_legacy_forced() &&
+        temperature == 0.0f &&
+        is_cuda_backend(impl_->state.backend) &&
+        impl_->state.hidden_bridge &&
+        impl_->state.code_pred_tokens_bridge;
+    impl_->state.code_pred_supergraph_active = false;
     transformer_internal::ops::maybe_reserve_scheduler_graphs(*this, prefill_len, required_ctx);
 
-    std::vector<float> hidden_out;
     std::vector<float> logits;
 
 #ifdef QWEN3_TTS_TIMING
     t0 = clk::now();
 #endif
-    if (!forward_prefill(prefill_embd.data(), prefill_len, 0, hidden_out, &logits)) {
-        return false;
+    const bool request_icl_prefill_cache =
+        !icl_prefill_cache_legacy_forced() &&
+        !trace_cfg.enabled &&
+        impl_->state.hidden_bridge && impl_->state.hidden_bridge_snapshot &&
+        reference_tokens && n_reference_tokens > 0 &&
+        reference_codes && n_reference_frames > 0;
+    const bool icl_prefill_cache_hit =
+        request_icl_prefill_cache &&
+        impl_->cached_icl_prefill_valid &&
+        impl_->cached_icl_prefill_len == prefill_len &&
+        impl_->cached_icl_prefill_n_ctx == impl_->state.cache.n_ctx &&
+        impl_->cached_icl_prefill_key.size() == prefill_embd.size() &&
+        memcmp(impl_->cached_icl_prefill_key.data(), prefill_embd.data(),
+               prefill_embd.size() * sizeof(float)) == 0;
+    if (icl_prefill_cache_hit) {
+        logits = impl_->cached_icl_prefill_logits;
+        last_hidden_ = impl_->cached_icl_prefill_hidden;
+        if (impl_->state.hidden_bridge && impl_->state.hidden_bridge_snapshot) {
+            ggml_backend_tensor_copy(impl_->state.hidden_bridge_snapshot,
+                                     impl_->state.hidden_bridge);
+        }
+        impl_->state.cache.n_used = prefill_len;
+        fprintf(stderr, "  Talker ICL prefill cache: reused %d rows\n", prefill_len);
+    } else {
+        if (!forward_prefill_internal(prefill_embd.data(), prefill_len, 0, nullptr, &logits)) {
+            return false;
+        }
+        if (request_icl_prefill_cache) {
+            impl_->cached_icl_prefill_key = prefill_embd;
+            impl_->cached_icl_prefill_logits = logits;
+            impl_->cached_icl_prefill_hidden = last_hidden_;
+            impl_->cached_icl_prefill_len = prefill_len;
+            impl_->cached_icl_prefill_n_ctx = impl_->state.cache.n_ctx;
+            impl_->cached_icl_prefill_valid = true;
+            if (impl_->state.hidden_bridge && impl_->state.hidden_bridge_snapshot) {
+                ggml_backend_tensor_copy(impl_->state.hidden_bridge,
+                                         impl_->state.hidden_bridge_snapshot);
+            }
+        } else {
+            impl_->cached_icl_prefill_valid = false;
+        }
     }
 #ifdef QWEN3_TTS_TIMING
     t1 = clk::now();
@@ -141,12 +224,9 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
 
     int32_t n_past = prefill_len;
     std::vector<int32_t> frame_codes(cfg.n_codebooks);
-    std::unordered_set<int32_t> generated_cb0_tokens;
+    std::vector<int32_t> generated_cb0_tokens;
+    transformer_sampling_state sampling{resolve_sampling_seed(seed), 0};
     const int32_t suppress_start = std::min(cfg.code_pred_vocab_size, cfg.codec_vocab_size);
-
-    std::vector<float> probs(cfg.codec_vocab_size);
-    std::vector<float> step_embd(cfg.hidden_size, 0.0f);
-    std::vector<float> embd_row(cfg.hidden_size);
 
     for (int frame = 0; frame < max_len; ++frame) {
         const bool trace_frame = transformer_internal::debug_trace_should_dump_frame(trace_cfg, frame);
@@ -164,17 +244,10 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
             }
         }
 
-        if (repetition_penalty != 1.0f) {
-            for (int32_t tok : generated_cb0_tokens) {
-                if (tok >= 0 && tok < cfg.codec_vocab_size) {
-                    if (logits[tok] > 0.0f) {
-                        logits[tok] /= repetition_penalty;
-                    } else {
-                        logits[tok] *= repetition_penalty;
-                    }
-                }
-            }
-        }
+        transformer_apply_repetition_penalty(logits.data(), cfg.codec_vocab_size,
+                                             generated_cb0_tokens.data(),
+                                             (int32_t) generated_cb0_tokens.size(),
+                                             repetition_penalty);
 
         if (trace_frame) {
             char post_rules_name[128];
@@ -186,41 +259,11 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
 
         int32_t next_token;
         if (temperature <= 0.0f) {
-            next_token = argmax_generate(logits.data(), cfg.codec_vocab_size);
+            next_token = transformer_argmax(logits.data(), cfg.codec_vocab_size);
         } else {
-            for (int32_t i = 0; i < cfg.codec_vocab_size; ++i) {
-                logits[i] /= temperature;
-            }
-
-            if (top_k > 0 && top_k < cfg.codec_vocab_size) {
-                std::vector<std::pair<float, int32_t>> scored(cfg.codec_vocab_size);
-                for (int32_t i = 0; i < cfg.codec_vocab_size; ++i) {
-                    scored[i] = {logits[i], i};
-                }
-                std::partial_sort(scored.begin(), scored.begin() + top_k, scored.end(),
-                    [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
-                        return a.first > b.first;
-                    });
-                float threshold = scored[top_k - 1].first;
-                for (int32_t i = 0; i < cfg.codec_vocab_size; ++i) {
-                    if (logits[i] < threshold) {
-                        logits[i] = -INFINITY;
-                    }
-                }
-            }
-
-            float max_logit = *std::max_element(logits.data(), logits.data() + cfg.codec_vocab_size);
-            double sum = 0.0;
-            for (int32_t i = 0; i < cfg.codec_vocab_size; ++i) {
-                probs[i] = expf(logits[i] - max_logit);
-                sum += probs[i];
-            }
-            for (int32_t i = 0; i < cfg.codec_vocab_size; ++i) {
-                probs[i] = (float) (probs[i] / sum);
-            }
-
-            std::discrete_distribution<int32_t> dist(probs.begin(), probs.end());
-            next_token = dist(impl_->rng);
+            next_token = transformer_sample_top_k_p(logits.data(), cfg.codec_vocab_size,
+                                                    temperature, top_k, top_p,
+                                                    1.0f, nullptr, 0, sampling);
         }
 
         if (next_token == cfg.codec_eos_id) {
@@ -239,25 +282,32 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
         }
 
         frame_codes[0] = next_token;
-        generated_cb0_tokens.insert(next_token);
+        generated_cb0_tokens.push_back(next_token);
         if (trace_frame) {
             char token_name[128];
             snprintf(token_name, sizeof(token_name), "frame%03d_cb0_token.i32.bin", frame);
             transformer_internal::debug_trace_write_bin(trace_cfg, token_name, &frame_codes[0], 1, "i32", {1});
 
-            char hidden_name[128];
-            snprintf(hidden_name, sizeof(hidden_name), "frame%03d_talker_hidden.f32.bin", frame);
-            transformer_internal::debug_trace_write_bin(trace_cfg, hidden_name, last_hidden_.data(),
-                                                        last_hidden_.size(), "f32",
-                                                        {(int64_t) last_hidden_.size()});
+            if (!last_hidden_.empty()) {
+                char hidden_name[128];
+                snprintf(hidden_name, sizeof(hidden_name), "frame%03d_talker_hidden.f32.bin", frame);
+                transformer_internal::debug_trace_write_bin(trace_cfg, hidden_name, last_hidden_.data(),
+                                                            last_hidden_.size(), "f32",
+                                                            {(int64_t) last_hidden_.size()});
+            }
         }
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
         std::vector<int32_t> codes_1_15;
-        if (!predict_codes_autoregressive(last_hidden_.data(), frame_codes[0], codes_1_15,
-                                          temperature, top_k, frame)) {
+        const bool need_host_hidden_for_predictor =
+            impl_->use_coreml_code_predictor || trace_cfg.enabled;
+        const float * predictor_hidden =
+            (need_host_hidden_for_predictor && !last_hidden_.empty()) ? last_hidden_.data() : nullptr;
+        if (!predict_codes_autoregressive(predictor_hidden, frame_codes[0], codes_1_15,
+                                          temperature, top_k, top_p,
+                                          sampling.seed, &sampling.subseq, frame)) {
             return false;
         }
 #ifdef QWEN3_TTS_TIMING
@@ -281,6 +331,11 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
             for (int cb = 0; cb < cfg.n_codebooks; ++cb) {
                 output.push_back(frame_codes[cb]);
             }
+            if (frame_callback && !(*frame_callback)(frame_codes.data(), cfg.n_codebooks,
+                                                     (int32_t) generated_cb0_tokens.size() - 1)) {
+                error_msg_ = "Generation aborted by frame callback";
+                return false;
+            }
         }
 
 #ifdef QWEN3_TTS_TIMING
@@ -291,43 +346,17 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
             break;
         }
 
-        std::fill(step_embd.begin(), step_embd.end(), 0.0f);
-
-#ifdef QWEN3_TTS_TIMING
-        t0 = clk::now();
-#endif
-        if (!transformer_internal::ops::lookup_single_embedding_row(*this, impl_->model.codec_embd, frame_codes[0], embd_row.data())) {
-            return false;
-        }
-        for (int32_t h = 0; h < cfg.hidden_size; ++h) {
-            step_embd[h] = embd_row[h];
-        }
-
-        for (int cb = 1; cb < cfg.n_codebooks; ++cb) {
-            int32_t code_token = frame_codes[cb];
-            if (!transformer_internal::ops::lookup_single_embedding_row(*this, impl_->model.code_pred_embd[cb - 1], code_token, embd_row.data())) {
-                return false;
-            }
-            for (int32_t h = 0; h < cfg.hidden_size; ++h) {
-                step_embd[h] += embd_row[h];
-            }
-        }
-#ifdef QWEN3_TTS_TIMING
-        t1 = clk::now();
-        timing.t_embed_lookup_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-#endif
-
         const float * trailing_row = (frame < trailing_len)
             ? trailing_text_hidden.data() + (size_t) frame * cfg.hidden_size
             : tts_pad_embed.data();
-        for (int32_t h = 0; h < cfg.hidden_size; ++h) {
-            step_embd[h] += trailing_row[h];
-        }
 
 #ifdef QWEN3_TTS_TIMING
         t0 = clk::now();
 #endif
-        if (!forward_step(step_embd.data(), n_past, logits)) {
+        const bool read_hidden_after_step =
+            impl_->use_coreml_code_predictor || trace_cfg.enabled;
+        if (!forward_step_internal(nullptr, frame_codes.data(), trailing_row,
+                                   n_past, logits, nullptr, read_hidden_after_step)) {
             return false;
         }
 #ifdef QWEN3_TTS_TIMING
@@ -344,8 +373,17 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
     const auto & t = timing;
     int nf = t.n_frames;
     fprintf(stderr, "\n=== Detailed Generation Timing (%d frames) ===\n", nf);
+    fprintf(stderr, "  Prefill rows:       %8d\n", t.n_prefill_tokens);
+    fprintf(stderr, "  Trailing rows:      %8d\n", t.n_trailing_tokens);
     fprintf(stderr, "\n  Prefill:\n");
-    fprintf(stderr, "    Build graph:      %8.1f ms\n", t.t_prefill_build_ms);
+    fprintf(stderr, "    Build prompt:     %8.1f ms\n", t.t_prefill_build_ms);
+    fprintf(stderr, "      Special text:   %8.1f ms\n", t.t_prefill_special_text_proj_ms);
+    fprintf(stderr, "      Instruct text:  %8.1f ms\n", t.t_prefill_instruct_text_proj_ms);
+    fprintf(stderr, "      Role text:      %8.1f ms\n", t.t_prefill_role_text_proj_ms);
+    fprintf(stderr, "      Body text:      %8.1f ms\n", t.t_prefill_body_text_proj_ms);
+    fprintf(stderr, "      Codec lookups:  %8.1f ms\n", t.t_prefill_codec_lookup_ms);
+    fprintf(stderr, "      Ref code embed: %8.1f ms\n", t.t_prefill_ref_code_embed_ms);
+    fprintf(stderr, "      Compose CPU:    %8.1f ms\n", t.t_prefill_compose_ms);
     fprintf(stderr, "    Forward total:    %8.1f ms\n", t.t_prefill_forward_ms);
     fprintf(stderr, "      Graph build:    %8.1f ms\n", t.t_prefill_graph_build_ms);
     fprintf(stderr, "      Graph alloc:    %8.1f ms\n", t.t_prefill_graph_alloc_ms);
@@ -357,6 +395,10 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
     fprintf(stderr, "      Graph alloc:    %8.1f ms   (%.1f ms/frame)\n", t.t_talker_graph_alloc_ms, nf > 0 ? t.t_talker_graph_alloc_ms / nf : 0.0);
     fprintf(stderr, "      Compute:        %8.1f ms   (%.1f ms/frame)\n", t.t_talker_compute_ms, nf > 0 ? t.t_talker_compute_ms / nf : 0.0);
     fprintf(stderr, "      Data I/O:       %8.1f ms   (%.1f ms/frame)\n", t.t_talker_data_ms, nf > 0 ? t.t_talker_data_ms / nf : 0.0);
+    fprintf(stderr, "        Input upload: %8.1f ms   (%.1f ms/frame)\n", t.t_talker_input_upload_ms, nf > 0 ? t.t_talker_input_upload_ms / nf : 0.0);
+    fprintf(stderr, "        Hidden read:  %8.1f ms   (%.1f ms/frame)\n", t.t_talker_hidden_read_ms, nf > 0 ? t.t_talker_hidden_read_ms / nf : 0.0);
+    fprintf(stderr, "        Logits read:  %8.1f ms   (%.1f ms/frame)\n", t.t_talker_logits_read_ms, nf > 0 ? t.t_talker_logits_read_ms / nf : 0.0);
+    fprintf(stderr, "        Sched reset:  %8.1f ms   (%.1f ms/frame)\n", t.t_talker_sched_reset_ms, nf > 0 ? t.t_talker_sched_reset_ms / nf : 0.0);
     fprintf(stderr, "\n  Code predictor (total / per-frame):\n");
     fprintf(stderr, "    Backend:          %s\n", impl_->use_coreml_code_predictor ? "CoreML (CPU+NE)" : "GGML");
     if (impl_->use_coreml_code_predictor && !impl_->coreml_code_predictor_path.empty()) {
@@ -367,9 +409,21 @@ bool TTSTransformer::generate(const int32_t * text_tokens, int32_t n_tokens,
     fprintf(stderr, "      Prefill (2tok): %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_prefill_ms, nf > 0 ? t.t_code_pred_prefill_ms / nf : 0.0);
     fprintf(stderr, "      Steps (14):     %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_steps_ms, nf > 0 ? t.t_code_pred_steps_ms / nf : 0.0);
     fprintf(stderr, "      Graph build:    %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_graph_build_ms, nf > 0 ? t.t_code_pred_graph_build_ms / nf : 0.0);
+    fprintf(stderr, "        Prefill:      %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_prefill_graph_build_ms, nf > 0 ? t.t_code_pred_prefill_graph_build_ms / nf : 0.0);
+    fprintf(stderr, "        Steps:        %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_steps_graph_build_ms, nf > 0 ? t.t_code_pred_steps_graph_build_ms / nf : 0.0);
     fprintf(stderr, "      Graph alloc:    %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_graph_alloc_ms, nf > 0 ? t.t_code_pred_graph_alloc_ms / nf : 0.0);
+    fprintf(stderr, "        Prefill:      %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_prefill_graph_alloc_ms, nf > 0 ? t.t_code_pred_prefill_graph_alloc_ms / nf : 0.0);
+    fprintf(stderr, "        Steps:        %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_steps_graph_alloc_ms, nf > 0 ? t.t_code_pred_steps_graph_alloc_ms / nf : 0.0);
     fprintf(stderr, "      Compute:        %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_compute_ms, nf > 0 ? t.t_code_pred_compute_ms / nf : 0.0);
+    fprintf(stderr, "        Prefill:      %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_prefill_compute_ms, nf > 0 ? t.t_code_pred_prefill_compute_ms / nf : 0.0);
+    fprintf(stderr, "        Steps:        %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_steps_compute_ms, nf > 0 ? t.t_code_pred_steps_compute_ms / nf : 0.0);
     fprintf(stderr, "      Data I/O:       %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_data_ms, nf > 0 ? t.t_code_pred_data_ms / nf : 0.0);
+    fprintf(stderr, "        Prefill:      %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_prefill_data_ms, nf > 0 ? t.t_code_pred_prefill_data_ms / nf : 0.0);
+    fprintf(stderr, "        Steps:        %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_steps_data_ms, nf > 0 ? t.t_code_pred_steps_data_ms / nf : 0.0);
+    fprintf(stderr, "        Input upload: %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_input_upload_ms, nf > 0 ? t.t_code_pred_input_upload_ms / nf : 0.0);
+    fprintf(stderr, "        Logits read:  %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_logits_read_ms, nf > 0 ? t.t_code_pred_logits_read_ms / nf : 0.0);
+    fprintf(stderr, "        Sched reset:  %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_sched_reset_ms, nf > 0 ? t.t_code_pred_sched_reset_ms / nf : 0.0);
+    fprintf(stderr, "      Sampling:       %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_sampling_ms, nf > 0 ? t.t_code_pred_sampling_ms / nf : 0.0);
     fprintf(stderr, "      CoreML total:   %8.1f ms   (%.1f ms/frame)\n", t.t_code_pred_coreml_ms, nf > 0 ? t.t_code_pred_coreml_ms / nf : 0.0);
     fprintf(stderr, "\n  Embed lookups:      %8.1f ms   (%.1f ms/frame)\n", t.t_embed_lookup_ms, nf > 0 ? t.t_embed_lookup_ms / nf : 0.0);
     double accounted = t.t_prefill_build_ms + t.t_prefill_forward_ms + t.t_talker_forward_ms + t.t_code_pred_ms + t.t_embed_lookup_ms;

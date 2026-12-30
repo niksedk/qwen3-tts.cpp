@@ -1,6 +1,6 @@
 # Qwen3-TTS Development Plan
 
-Last updated: 2026-03-09
+Last updated: 2026-07-12
 
 ## Purpose
 
@@ -9,6 +9,9 @@ Maintain a single, current plan that separates:
 - What is already implemented
 - What is partially implemented or unverified
 - What should be implemented next
+
+The detailed CUDA and inference optimization backlog, including completed and
+rejected experiments, lives in [`performance_roadmap.md`](performance_roadmap.md).
 
 ## Current State (Implemented)
 
@@ -26,19 +29,31 @@ Maintain a single, current plan that separates:
 | 1.7B `small_to_mtp` projection support | Implemented | GGUF conversion and C++ loading now include `code_pred.small_to_mtp.{weight,bias}` and apply projection in predictor prefill/step paths. |
 | Missing-projection safety guard | Implemented | Loader now fails fast with a clear message when a model requires `small_to_mtp` but GGUF is missing those tensors. |
 | Python vs C++ trace tooling | Implemented | `scripts/dump_python_trace.py` and `scripts/debug_trace_report.py` allow frame/step-level parity checks. |
+| Python parity provenance and exact gates | Implemented | `validate_device_chain_python` records repository/binary/model/HF revisions and hashes, selects cached snapshots deterministically, mirrors official ICL decode-and-trim behavior, and reports the known extra C++ max-token frame separately from exact common-trajectory parity. |
 | Windows 1.7B CLI regression hook | Implemented | `scripts/run_all_tests.ps1` now supports optional 1.7B CLI checks (`-Require17B`, `-ModelName17`, `-Model17Speaker`). |
 | 1.7B instruction prompt parity | Implemented | C++ now routes `--instruct/--instruction` through separate instruction tokens (`encode_instruct` + transformer `instruct_tokens`), mirroring Python `instruct_ids` behavior and preventing read-aloud instruction regressions. |
-| 1.7B converter/regeneration baseline | Implemented | Team baseline now assumes regenerated `qwen3-tts-1.7b-f16.gguf` from current converter before runtime/debug comparisons. |
+| 1.7B converter/regeneration baseline | Implemented | Team baseline now assumes regenerated Serveurperso-compatible `qwen-talker-1.7b-base-Q8_0.gguf` from current converter before runtime/debug comparisons. |
 | Lightweight 1.7B deterministic gate | Implemented | A lightweight 1.7B regression check is now part of the active regression workflow. |
+| Recurrent SwiGLU fusion | Implemented | Talker and Code Predictor recurrent FFNs use `ggml_swiglu_split()`; commit `e9c4a21`. |
+| Code Predictor KV physical reuse | Implemented | Per-frame physical zeroing is disabled by default after overwrite-safety validation; commit `99ebc44`. |
+| CUDA packed recurrent QKV | Implemented | Code Predictor uses packed QKV for both model sizes; Talker uses it for 1.7B. Final paired gain was about 4.1% on 0.6B and 5.0% on 1.7B; commit `93867a5`. |
+| Greedy CUDA Code Predictor supergraph | Implemented | Prefill plus all 14 recurrent predictor steps now execute as one unrolled graph with device-resident argmax/token/KV dependencies. It is automatic for greedy CUDA on 0.6B and 1.7B; sampled, trace, CPU, and unsupported paths retain the established implementation. |
+| Stateful low-latency streaming decoder | Implemented | Streaming chunks up to four codec frames automatically preserve decoder KV and causal convolution state, reuse width-specific graphs, and snapshot repeated ICL reference state. Larger chunks retain the byte-identical overlap fallback after crossover benchmarking. |
+| Exact resident ICL Talker prefill reuse | Implemented | Byte-identical repeated full ICL prefills reuse immutable Talker KV rows plus backend-resident hidden state automatically. Changed text/voice/configuration misses safely because target text and reference codes share positions in the official layout. |
+| CUDA packed Talker frame embeddings | Rejected | Reverted after the stricter 1.7B F32 Python ICL gate exposed a trajectory regression: `1008/1008` before, `521/1008` packed, and `1008/1008` after restoration. The measured Q8 speedup was too small to justify the loss. |
+| CUDA short-decoder rest projection | Partial | Inputs up to 63 frames sum the 15 rest-codebook embeddings before their shared projection; longer and unmeasured paths retain the legacy graph after length-dependent A/B regressions. |
+| Persistent performance roadmap | Implemented | `docs/performance_roadmap.md` records completed, rejected, and open performance work with a reusable validation protocol. |
 
 ## Current State (Open / Needs Verification)
 
 | Area | Status | Notes |
 |---|---|---|
 | 1.7B regression coverage in automated tests | Partial | Lightweight 1.7B regression is in place; promote to stricter deterministic artifact-backed gate in CI where practical. |
+| 1.7B Python parity workflow | Implemented locally | `validate_device_chain_python.ps1` supports 1.7B, speaker-only/ICL prompts, saved Python prompt artifacts, Q8/BF16/F32 matrices, and an exact historical F32 gate. Promote suitable assets to CI where storage permits. |
+| 1.7B long-run exact parity | Partial | Historical and current F32 ICL binaries both match Python exactly through 73 frames in the 96-token case, then follow the same divergent trajectory. The restored 32/64-token gates are exact; longer exact parity remains separate future work. |
 | Cross-speaker/perceptual validation for 1.7B | Open | Validate multiple built-in speakers and prompts after projection fix to guard against voice-specific regressions. |
-| M-RoPE position handling consistency | Partial | Remaining path consistency should still be audited and documented with explicit expected layouts per path. |
-| CUDA throughput benchmark refresh | Needs verification | Re-run and publish comparable CPU/CUDA benchmark data after the 1.7B predictor changes. |
+| M-RoPE position handling consistency | Partial | The supported unpadded single-item layout matches official Python and oversized prefill position writes now fail before touching tensor memory. Batched/padded variants still need explicit artifact-backed coverage. |
+| Remaining CUDA throughput work | Active | Continue from `docs/performance_roadmap.md`; the full greedy Code Predictor supergraph is accepted, while asynchronous replay chaining and packed QKV in the two-token prefill remain documented rejected experiments. |
 | Android / Snapdragon support | Backlog | Add Android NDK build support for the native library, portable model-path handling, and an initial CPU-first deployment path; evaluate Vulkan and Hexagon acceleration later for Snapdragon-class devices. |
 
 ## Performance Baselines and Targets
@@ -90,7 +105,8 @@ Exit criteria:
 
 Scope:
 
-- Continue CUDA-centric optimizations for encoder, predictor orchestration, and vocoder.
+- Continue CUDA-centric optimizations using `docs/performance_roadmap.md` as the
+  source of truth for experiment order and prior negative results.
 - Prioritize wins that preserve output quality and determinism gates.
 
 Exit criteria:
@@ -114,10 +130,10 @@ Exit criteria:
 
 ## Immediate Next Actions
 
-1. Audit and document M-RoPE position writes in `tts_transformer.cpp`; add assertions where practical.
-2. Re-run baseline CPU and CUDA benchmarks with identical prompts, token limits, and reporting fields.
+1. Promote the exact 0.6B F16 and 1.7B F32 ICL Python gates into reproducible tracked or nightly fixtures, including explicit M-RoPE layout coverage.
+2. Reprofile the synchronous Code Predictor before selecting another local kernel candidate; do not repeat asynchronous replay chaining or two-token prefill QKV packing without new backend evidence.
 3. Expand 1.7B cross-speaker/perceptual validation to include instruction-heavy prompts.
-4. Update this document with measured results and move verified items from "Open" to "Implemented".
+4. Update `docs/performance_roadmap.md` after every accepted or rejected performance experiment.
 5. Keep Android support in backlog until correctness and benchmark gates are stable; when started, begin with NDK/shared-library portability and CPU-first on-device validation.
 
 ## Ownership and Update Rule
