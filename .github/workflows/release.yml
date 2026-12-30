@@ -6,6 +6,11 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      windows_variant:
+        description: 'Windows package to build'
+        type: choice
+        options: [all, vulkan, cuda, cpu]
+        default: all
       windows_only:
         description: 'Only rebuild Windows packages'
         type: boolean
@@ -17,6 +22,7 @@ on:
 
 jobs:
   windows-vulkan:
+    if: github.event_name == 'push' || inputs.windows_variant == 'all' || inputs.windows_variant == 'vulkan'
     name: Windows x64 (Vulkan)
     runs-on: windows-2022
     permissions:
@@ -46,6 +52,7 @@ jobs:
             -DGGML_AVX512_VBMI=OFF `
             -DGGML_AVX512_VNNI=OFF `
             -DGGML_AVX512_BF16=OFF `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
 
       - name: Build qwen3-tts-server (Release)
@@ -104,6 +111,7 @@ jobs:
           prerelease: ${{ contains(steps.name.outputs.version, '-') }}
 
   windows-cuda:
+    if: github.event_name == 'push' || inputs.windows_variant == 'all' || inputs.windows_variant == 'cuda'
     name: Windows x64 (CUDA)
     runs-on: windows-2022
     permissions:
@@ -149,6 +157,7 @@ jobs:
             -DGGML_AVX512_BF16=OFF `
             "-DCMAKE_CUDA_ARCHITECTURES=${{ env.CUDA_ARCHITECTURES }}" `
             "-DCMAKE_CUDA_FLAGS=--diag-suppress=221" `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
 
       - name: Build qwen3-tts-server (Release)
@@ -220,6 +229,7 @@ jobs:
           prerelease: ${{ contains(steps.name.outputs.version, '-') }}
 
   windows-cpu:
+    if: github.event_name == 'push' || inputs.windows_variant == 'all' || inputs.windows_variant == 'cpu'
     name: Windows x64 (CPU only, multi-variant)
     runs-on: windows-2022
     permissions:
@@ -247,6 +257,7 @@ jobs:
             -DBUILD_SHARED_LIBS=ON `
             -DGGML_BACKEND_DL=ON `
             -DGGML_CPU_ALL_VARIANTS=ON `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
 
       - name: Build qwen3-tts-server (Release)
